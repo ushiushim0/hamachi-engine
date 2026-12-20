@@ -50,6 +50,9 @@ static void knobs_init(void) {
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
     if (!getenv("HV_CODE_MASK")) hv_knob[HV_K_CODEMASK] = 1;
     if (!getenv("HV_KEEP_SEGS")) hv_knob[HV_K_KSEGS] = 4;
+    /* Short cold parts through shared code. Fold7 2026-12-20, four apps opened three times from one saved desktop: 49.6 s
+       against 51.6 s (means of 6 runs each), 3 % fewer cycles. */
+    if (!getenv("HV_COLD_SMALL")) hv_knob[HV_K_COLD_SMALL] = 1;
 #ifdef __ANDROID__
     /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
     if (getenv("HV_TIMESCALE") && atoi(getenv("HV_TIMESCALE")) > 0) hv_android_cnt_mult = hv_android_cnt_mult / 100 * (uint64_t)atoi(getenv("HV_TIMESCALE"));
