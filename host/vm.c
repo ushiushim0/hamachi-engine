@@ -409,7 +409,7 @@ int hv_vm_resume(const char *path) {
     int r = hv_state_load(&board, path);
     fprintf(stderr, "hengevm: state: load %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
     if (r == 0) {
-        hv_state_discard(path); /* the throw-away disk's blocks */
+        if (!disk.ov || !getenv("HV_STATE_FROM")) hv_state_discard(path); /* the throw-away disk's blocks */
         return HV_RESUME_DONE;
     }
     if (access(path, F_OK) != 0) return HV_RESUME_BROKEN; /* past the point where the state is used up */

@@ -338,6 +338,7 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     LOG("starting the Mac in %s (Henge engine, %d CPUs, %d MB)", dir, cpus, ram_mb);
     const char *extra = boot_args[0] ? boot_args : getenv("HV_KERNEL_BOOT_ARGS");
     snprintf(state_path, sizeof state_path, "%s/suspended.state", dir);
+    if (getenv("HV_STATE_FROM") && getenv("HV_DISK_OVERLAY")) snprintf(state_path, sizeof state_path, "%s", getenv("HV_STATE_FROM")); /* measuring */
     if (access(state_path, F_OK) == 0) { /* seconds of reading: not on the app's main thread */
         snprintf(start_args, sizeof start_args, "%s", extra ? extra : "");
         state = RESUMING;

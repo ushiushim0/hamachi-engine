@@ -1687,7 +1687,8 @@ int hv_state_load(HvVmapple *b, const char *path) {
 
     uint8_t build_id[32];
     compute_build_id(build_id);
-    if (memcmp(hdr.engine_build_id, build_id, 32) != 0) REFUSE("another build of the engine wrote it");
+    /* HV_STATE_ANY_BUILD (measuring): engines are compared from one state, which is right only while no saved struct changed. */
+    if (memcmp(hdr.engine_build_id, build_id, 32) != 0 && !getenv("HV_STATE_ANY_BUILD")) REFUSE("another build of the engine wrote it");
 
     uint32_t cur_w = 0, cur_h = 0;
     hv_pvg_lite_get_mode(&cur_w, &cur_h);
@@ -1750,12 +1751,14 @@ int hv_state_load(HvVmapple *b, const char *path) {
     uint64_t t1 = now_ms();
 
     /* One-use-only commit point: rename away and fsync directory before mutating guest state. */
-    if (rename(path, consumed_path) != 0) goto out;
-    if (fsync_dir_of(path) != 0) {
+    /* HV_STATE_FROM (measuring): a throw-away disk's state that is read again and again, so it stays. */
+    int keep = getenv("HV_STATE_FROM") && board_root_disk(b) && board_root_disk(b)->ov;
+    if (!keep && rename(path, consumed_path) != 0) goto out;
+    if (!keep && fsync_dir_of(path) != 0) {
         (void)rename(consumed_path, path);
         goto out;
     }
-    renamed = 1;
+    renamed = !keep;
 
     /* Pass 2: restore RAM chunks and keep zero/ballooned gaps as holes. */
     hv_virtio_snd_quiesce(b->snd);
@@ -1778,8 +1781,10 @@ int hv_state_load(HvVmapple *b, const char *path) {
 
     close(fd);
     fd = -1;
-    unlink(consumed_path);
-    (void)fsync_dir_of(path);
+    if (renamed) {
+        unlink(consumed_path);
+        (void)fsync_dir_of(path);
+    }
     rc = 0;
     fprintf(stderr, "hengevm: state: %llu MB: checked in %llu ms, put back in %llu, devices and GPU %llu\n", (unsigned long long)(file_size >> 20),
             (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(now_ms() - t2));
