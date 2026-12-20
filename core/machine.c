@@ -43,6 +43,10 @@ static void knobs_init(void) {
     if (!getenv("HV_GROUPS")) hv_knob[HV_K_GROUPS] = 1;
     if (!getenv("HV_CODE_MASK")) hv_knob[HV_K_CODEMASK] = 1;
     if (!getenv("HV_KEEP_SEGS")) hv_knob[HV_K_KSEGS] = 4;
+#ifdef __ANDROID__
+    /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
+    if (getenv("HV_TIMESCALE") && atoi(getenv("HV_TIMESCALE")) > 0) hv_android_cnt_mult = hv_android_cnt_mult / 100 * (uint64_t)atoi(getenv("HV_TIMESCALE"));
+#endif
 }
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
