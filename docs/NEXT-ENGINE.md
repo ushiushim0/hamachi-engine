@@ -167,6 +167,16 @@ While apps open the guest's CPUs are idle 30-90 % of the time: fewer cycles shor
 **All of it together** (2026-12-21, one build, interleaved, 3 runs each): today's defaults 44.1 s (42.7-46.0) and 486 Gcyc, with HV_COLD_SMALL=0 HV_XREFILL=0 (v0.1.5.3's settings) 50.8 s (49.4-51.8) and 528 Gcyc:
 13 % less time, 8 % fewer cycles.
 
+**What an opening app waits for** (2026-12-21; branch hiramasa-wait, HV_WTRACE: every thread switch, who wakes whom, idle CPUs, and the guest's call chains every millisecond; runs as fast with it as without).
+One thread. The app's main thread is running 65-78 % of the time until the window is there; waiting for others is 15-20 % (most of it 160-190 short questions to WindowServer), waiting for a CPU 2-5 %.
+- What runs beside it hardly matters: ColorSync used a whole CPU more in the second round than in the third, and the same apps opened 3 % faster without it. Holding back background work is not worth building.
+- In a warm launch its time is spread over SwiftUI, the Objective-C and Swift runtimes and CoreFoundation; no function over 5 %, 12 % in macOS's kernel. Nothing to fix in one place.
+- **The first launch is slow because nothing is translated yet.** Throwing only the translations away before a launch, the Mac itself warm (3 launches each way, alternating): Calculator 4.27 s against 2.83,
+  TextEdit 3.11 against 2.20, System Settings 6.14 against 3.38; 13.5 against 8.4 s together, 38 % less with the translations there. (The switch empties TLBs and branch caches too; those are full again in milliseconds.)
+  After every start and every resume everything is in that state. In a first launch of Calculator 34 % of the main thread's 11.5 Gcyc are the engine (translating 12 %, lookups and TLB 12 %, loop 4 %), and the translated code
+  itself takes 7.6 Gcyc instead of 4.6. Blocks are 5 guest instructions long, 90-140 thousand made a second, about 3 us of CPU each.
+- `sample` in the guest is no use here: it stops the app for every library that loads.
+
 **Open: one launch that waited 22 s** (2026-12-20, the last run of the day, defaults). Activity Monitor, second round, 21.9 s instead of 3-4; the only one in 54 runs (648 launches). The guest was mostly
 idle meanwhile (3.5 of 4 CPUs in WFI, 930 interrupts a second), no error in the log: something waited for an answer, in macOS (`open` right after `pkill`) or because the engine lost a wakeup. Not looked into.
 
