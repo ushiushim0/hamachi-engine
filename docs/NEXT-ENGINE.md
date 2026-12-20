@@ -157,6 +157,13 @@ descriptors uses one tag for them. It works (107 of 128 chunks, no wrong target 
 the refills save (4.7 -> 3.1 % of CPU) the thunk of direct branches to other pages costs again (3.1 -> 4.9 %). Those branches, never chained and looked up 10 million times a second, are the next thing to
 look at: inside shared code they could be chained for good. Third idea for this cache without a gain. tests/test_sr_ijc.c does not fit the last rules (2 failures, then it hangs).
 
+**Chained branches that took the long way for good** (found and fixed 2026-12-21, HV_XREFILL, on). A branch chained to another page checks that page's fetch tag in the TLB. Process switches take the
+user tags away; the thunk then found the target in the branch cache and nobody put the tag back. Counted by reason while apps open: 4.5-18 million such lookups a second with an empty entry, 1 million to
+shared blocks (never chained), 0.5 million where another page had the slot, none where the page had really moved. Now an empty entry goes through hv_ijc_resolve once: 45.3 s against 47.0 s, 490 against 516 Gcyc
+(3 runs each, every one with it better than every one without). When the branch cache still has the target the block hash is skipped (44.7 against 45.7 s, within the noise).
+HV_SR_IJC tried again on top of it (branch hiramasa-sr2, every checked hit right): 46.1 against 45.6 s, 2 % fewer cycles. Not worth its 1,500 lines; shelved for good.
+While apps open the guest's CPUs are idle 30-90 % of the time: fewer cycles shorten the wait less and less. Next to find out: what the opening app waits for (one thread's chain of work, not all CPUs' sum).
+
 **Open: one launch that waited 22 s** (2026-12-20, the last run of the day, defaults). Activity Monitor, second round, 21.9 s instead of 3-4; the only one in 54 runs (648 launches). The guest was mostly
 idle meanwhile (3.5 of 4 CPUs in WFI, 930 interrupts a second), no error in the log: something waited for an answer, in macOS (`open` right after `pkill`) or because the engine lost a wakeup. Not looked into.
 
