@@ -212,6 +212,11 @@ static void display_set_page(HvPvgLite *p, uint64_t pa) {
     PUTF(0xa24, 1.0f);
     PUTF(0xa38, 1.0f);
     d[0xa73] = 1;
+    /* The display's UUID as text (read by the driver of macOS 27.2, not by 15.6's). Without it the driver makes up a random one
+       at every start, and ColorSync keeps a profile and a record of every display it has ever seen: with 130 of them each
+       request for the display's profile took 120 ms, 5 % of a CPU at idle and 14 % of all CPU time while apps open.
+       (+0x60 = 1 leaves the UUID out altogether, and 27.2 then shows nothing.) */
+    memcpy(d + 0xa74, "48414D41-4348-4920-8000-000000000001", 37);
     p->display_seq = 1;
     __atomic_store_n((uint32_t *)(d + 0x200), p->display_seq, __ATOMIC_RELEASE); /* mode list seq, which the guest acks */
     d[0xfa9] = 1;    /* ack pending */

@@ -1768,7 +1768,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     /* Apply all device, CPU, ROM, clock, and optional GPU sections. */
     if (parse_and_process_sections(b, sec_data, (size_t)hdr.sections_len, 0) != 0) goto out;
 
-    calendar_advance(&ctx.calendar, hv_clock_away_ns);
+    if (!getenv("HV_STATE_FROM")) calendar_advance(&ctx.calendar, hv_clock_away_ns); /* measuring: always the same time, or the jobs that came due meanwhile run too */
     hv_pcie_rebuild_lines(b->pcie);
     hv_machine_reset_after_load(b->m);
     hv_gicv3_update(b->gic);
