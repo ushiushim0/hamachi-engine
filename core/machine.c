@@ -512,11 +512,27 @@ void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     return r->host + (pa - r->pa);
 }
 
+/* Guest RAM (p) to or from a buffer. An aligned access of up to 8 bytes is one access, as the guest's instruction
+   makes it: memcpy may store a word as two that overlap, and the second undoes what another CPU wrote between. */
+static void ram_load(void *buf, const void *p, unsigned len) {
+#define ONE(T) case sizeof(T): if (!((uintptr_t)p & (sizeof(T) - 1))) { T v = __atomic_load_n((const T *)p, __ATOMIC_RELAXED); memcpy(buf, &v, sizeof v); return; } break;
+    switch (len) { ONE(uint16_t) ONE(uint32_t) ONE(uint64_t) }
+#undef ONE
+    memcpy(buf, p, len);
+}
+
+static void ram_store(void *p, const void *buf, unsigned len) {
+#define ONE(T) case sizeof(T): if (!((uintptr_t)p & (sizeof(T) - 1))) { T v; memcpy(&v, buf, sizeof v); __atomic_store_n((T *)p, v, __ATOMIC_RELAXED); return; } break;
+    switch (len) { ONE(uint16_t) ONE(uint32_t) ONE(uint64_t) }
+#undef ONE
+    memcpy(p, buf, len);
+}
+
 /* MMIO is accessed in naturally sized pieces of at most 8 bytes. */
 int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
     void *p = hv_phys_ptr(m, pa, len);
     if (p) {
-        memcpy(buf, p, len);
+        ram_load(buf, p, len);
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);
@@ -558,7 +574,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->watch_pa, (unsigned long long)v, len, (unsigned long long)pa,
                     (unsigned long long)m->access_pc);
         }
-        memcpy(r->host + off, buf, len);
+        ram_store(r->host + off, buf, len);
         if (counted) __atomic_add_fetch(&r->code_wend[first], 1, __ATOMIC_SEQ_CST);
         return 0;
     }

@@ -73,7 +73,7 @@ GPU_LIBS =
 endif
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_emulate $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices
+        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_xhci
 
 all: $(TESTS) $(B)/hengevm
 
@@ -206,6 +206,8 @@ $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_devices: tests/test_devices.c $(B)/gen/devices_programs.o $(B)/gen/harness.o $(ENGINE) $(DEV) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) $^ $(LIBS) -o $@
+$(B)/test_xhci: tests/test_xhci.c devices/xhci.c $(COMPAT)
+	$(CC) $(CFLAGS) $(LDFLAGS) tests/test_xhci.c $(COMPAT) $(LIBS) -o $@
 $(B)/test_%: tests/test_%.c $(B)/gen/%_programs.o $(B)/gen/harness.o $(ENGINE)
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) $^ $(LIBS) -o $@
 

@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <mach/mach_time.h>
 
 #include "machine.h"
 
@@ -42,6 +43,7 @@ enum { CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SHO
 #define PORT_CEC (1u << 23)
 #define PORT_CHANGES (PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_PRC | PORT_PLC | PORT_CEC)
 #define SPEED_FULL 1
+#define PORT_RESET_TICKS 240000u /* a port reset takes 10 ms (USB 2.0, 7.1.7.5: TDRST), at 24 MHz */
 
 #define DCI_IN 3 /* endpoint 1 IN, on both devices */
 
@@ -207,10 +209,20 @@ static void load_segment(HvXhci *x, struct HvXhciIntr *it) {
     it->index = 0;
 }
 
-static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uint32_t control) {
-    struct HvXhciIntr *it = &x->intr[target < HV_XHCI_INTRS ? target : 0];
-    if (!it->erstsz || !it->seg_size) return;
-    uint32_t trb[4] = {(uint32_t)param, (uint32_t)(param >> 32), status, (control & ~1u) | (uint32_t)it->pcs};
+/* Is there no room for one more event? The place after it must not be the one the guest reads
+   next (ERDP): a full ring and an empty one would look the same to it. */
+static int ring_full(HvXhci *x, struct HvXhciIntr *it) {
+    uint64_t next = it->seg_base + 16ull * (it->index + 1);
+    if (it->index + 1 == it->seg_size) {
+        uint64_t entry;
+        rd(x, it->erstba + 16ull * (it->seg_index + 1 < it->erstsz ? it->seg_index + 1 : 0), &entry, 8);
+        next = entry & ~0x3full;
+    }
+    return next == (it->erdp & ~0xfull);
+}
+
+static void put_event(HvXhci *x, struct HvXhciIntr *it, const uint32_t ev[4]) {
+    uint32_t trb[4] = {ev[0], ev[1], ev[2], (ev[3] & ~1u) | (uint32_t)it->pcs};
     wr(x, it->seg_base + 16ull * it->index, trb, 16);
     if (++it->index == it->seg_size) { /* next segment, or wrap and flip the cycle */
         if (++it->seg_index >= it->erstsz) {
@@ -221,6 +233,27 @@ static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uin
     }
     it->iman |= 1;        /* IP */
     x->usbsts |= 1u << 3; /* EINT */
+}
+
+/* The guest has read some events: give it the ones that were waiting for room. */
+static void flush_held(HvXhci *x, struct HvXhciIntr *it) {
+    if (it->hhead == it->htail) return;
+    while (it->hhead != it->htail && !ring_full(x, it)) put_event(x, it, it->held[it->hhead++ % HV_XHCI_HELD]);
+    update_irq(x);
+}
+
+/* Writing on over events the guest has not read yet made it lose its place in the ring: it saw
+   no more events until the writer came round again (macOS 13 waited 4 minutes for its pointer). */
+static void event_to(HvXhci *x, int target, uint64_t param, uint32_t status, uint32_t control) {
+    struct HvXhciIntr *it = &x->intr[target < HV_XHCI_INTRS ? target : 0];
+    if (!it->erstsz || !it->seg_size) return;
+    uint32_t ev[4] = {(uint32_t)param, (uint32_t)(param >> 32), status, control & ~1u};
+    if (it->hhead != it->htail || ring_full(x, it)) {
+        if (it->htail - it->hhead < HV_XHCI_HELD) memcpy(it->held[it->htail++ % HV_XHCI_HELD], ev, sizeof ev);
+        else fprintf(stderr, "hengevm: xhci: an event was lost (ring %d full)\n", target);
+        return;
+    }
+    put_event(x, it, ev);
     update_irq(x);
 }
 
@@ -623,15 +656,30 @@ static void port_connect(HvXhci *x) {
     }
 }
 
+/* End the resets whose time is over: the port is enabled, in U0. */
+static void port_resets(HvXhci *x) {
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        if (!x->reset_end[p] || mach_absolute_time() < x->reset_end[p]) continue;
+        x->reset_end[p] = 0;
+        x->portsc[p] = (x->portsc[p] & ~(PORT_PR | 0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
+        port_event(x, p);
+    }
+}
+
 static void port_write(HvXhci *x, int p, uint32_t v) {
     if (xlog()) fprintf(stderr, "xhci: portsc write %08x (was %08x)\n", v, x->portsc[p]);
     uint32_t s = x->portsc[p];
     s &= ~(v & PORT_CHANGES); /* write 1 to clear */
     if (v & PORT_PED) s &= ~PORT_PED;
-    if (v & PORT_PR) { /* reset: enabled, in U0 */
-        s = (s & ~(0xfu << PORT_PLS_SHIFT)) | PORT_PED | PORT_PRC;
+    if (s & PORT_PR) { /* a reset is under way: it goes on to its end */
         x->portsc[p] = s;
-        port_event(x, p);
+        return;
+    }
+    if (v & PORT_PR) {
+        /* macOS 13 resets a port again and again until 50 ms have passed. A reset that was over at
+           once made that thousands of resets, each with its event, far more than the ring holds. */
+        x->portsc[p] = (s & ~PORT_PED) | PORT_PR;
+        x->reset_end[p] = mach_absolute_time() + PORT_RESET_TICKS;
         return;
     }
     if ((v & PORT_LWS) && (s & PORT_CCS)) {
@@ -667,6 +715,7 @@ static void reset(HvXhci *x) {
         memset(d->ep_running, 0, sizeof d->ep_running);
     }
     x->dev[2].state[0] = 0x01; /* Report ID 1 */
+    memset(x->reset_end, 0, sizeof x->reset_end);
     for (int p = 0; p < HV_XHCI_PORTS; p++)
         x->portsc[p] = PORT_PP | PORT_CCS | PORT_CSC | (uint32_t)SPEED_FULL << PORT_SPEED_SHIFT | 7u << PORT_PLS_SHIFT;
     update_irq(x);
@@ -714,6 +763,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         }
     } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
         int p = (int)(off - PORTREGS) / 16;
+        port_resets(x);
         v = (off - PORTREGS) % 16 == 0 ? x->portsc[p] : 0;
     } else if (off >= RT && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         if (off - RT < 0x20) return 0; /* MFINDEX */
@@ -787,6 +837,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         case 0x38: x->config = (uint32_t)v; break;
         }
     } else if (off >= PORTREGS && off < PORTREGS + 16u * HV_XHCI_PORTS) {
+        port_resets(x);
         if ((off - PORTREGS) % 16 == 0) port_write(x, (int)(off - PORTREGS) / 16, (uint32_t)v);
     } else if (off >= RT + 0x20 && off < RT + 0x20 + 32u * HV_XHCI_INTRS) {
         struct HvXhciIntr *it = &x->intr[(off - RT - 0x20) / 32];
@@ -806,6 +857,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
                 it->erstba &= ~0x3full;
                 it->seg_index = 0;
                 it->pcs = 1;
+                it->hhead = it->htail = 0;
                 load_segment(x, it);
             }
             break;
@@ -813,6 +865,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
         case 0x1c:
             set64(&it->erdp, r - 0x18, v, size);
             if (r == 0x18 && (v & 8)) it->erdp &= ~8ull; /* EHB: write 1 to clear */
+            if (r == 0x1c || size == 8) flush_held(x, it);
             break;
         }
     } else if (off >= DB && off < DB + 4u * (HV_XHCI_SLOTS + 1)) {
@@ -966,6 +1019,8 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
 
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
+    port_resets(x);
+    for (int i = 0; i < HV_XHCI_INTRS; i++) flush_held(x, &x->intr[i]);
     for (int i = 0; i < HV_XHCI_DEVS; i++)
         if (x->dev[i].rhead != x->dev[i].rtail) run_ep_in(x, i);
 }

@@ -166,6 +166,22 @@ PROGRAM p_sysregs
     mrs x23, cntv_ctl_el0      // enabled and already expired: ISTATUS set
 END p_sysregs
 
+// SCTLR_EL1 reads back with CP15BEN clear and ITD and SED set whatever is written: there is no AArch32 at EL0.
+PROGRAM p_sctlr
+    SETUP
+    mrs x1, sctlr_el1
+    orr x2, x1, #(1 << 5)
+    bic x2, x2, #(3 << 7)
+    msr sctlr_el1, x2
+    isb
+    mrs x3, sctlr_el1
+    orr x4, x2, #(1 << 27)  // EnDA, as xnu flips it
+    msr sctlr_el1, x4
+    isb
+    mrs x5, sctlr_el1
+    msr sctlr_el1, x1
+END p_sctlr
+
 // The test raises the IRQ line before running; it is masked until DAIFClr.
 PROGRAM p_irq
     SETUP

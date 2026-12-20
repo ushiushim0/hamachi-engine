@@ -82,6 +82,7 @@ struct HvPvgLite {
     double last_tally;
     _Atomic(HvPvgMetal *) metal; /* release-published after the cached layer is applied */
     int metal_tried;
+    int desc_kind; /* how the guest lays out surface descriptors (DESC_*), told from the first ones mapped */
     uint32_t stamps_pending; /* channels Metal finished, for the next poll */
 };
 
@@ -99,6 +100,13 @@ static const uint32_t device_info[][2] = {
 static uint32_t *guest32(HvPvgLite *p, uint64_t pa) { return hv_phys_ptr(p->m, pa, 4); }
 
 static uint32_t reg(HvPvgLite *p, uint32_t off) { return p->regs[(off - 0x1000) / 4]; }
+
+/* Op 0x33 (macOS 13; later systems: 0x44), {task, page, count}: the task offset of its object list, in 16 KB
+   pages. The entries are the same. */
+static void old_object_list(HvPvgLite *p, uint32_t task, uint32_t page) {
+    if (p->log) fprintf(stderr, "hengevm: pvg-lite: object list of task %u at page %x\n", task, page);
+    if (task < 512) __atomic_store_n(&p->task_objects[task], (uint64_t)page << 14, __ATOMIC_RELEASE);
+}
 
 static void do_root(HvPvgLite *p) {
     uint64_t buf = (uint64_t)reg(p, 0x1030) << 14;
@@ -120,6 +128,10 @@ static void do_root(HvPvgLite *p) {
         if ((hdr[0] & 0xffff) == 0x38 && hdr[1] >= 28) {
             uint32_t *id = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 24) % ring);
             if (id && page && *id >> 1 < 512) __atomic_store_n(&p->task_root[*id >> 1], *page, __ATOMIC_RELEASE);
+        }
+        if ((hdr[0] & 0xffff) == 0x33 && hdr[1] >= 24) {
+            uint32_t *id = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 16) % ring);
+            if (id && page) old_object_list(p, *id, *page);
         }
         if ((hdr[0] & 0xffff) == 0x3a && hdr[1] >= 24) {
             uint32_t *count = guest32(p, buf + off + (at + 12) % ring), *page = guest32(p, buf + off + (at + 20) % ring);
@@ -560,6 +572,11 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
         if (args[0] >> 1 < 512) __atomic_store_n(&p->task_root[args[0] >> 1], args[3], __ATOMIC_RELEASE);
         return;
     }
+    if (op == 0x33) {
+        ring_read(p, table, size, rd + 12 + skip, args, 12);
+        old_object_list(p, args[0], args[1]);
+        return;
+    }
     if (op == 0x44) {
         ring_read(p, table, size, rd + 12 + skip, args, 28);
         if (args[0] < 512) {
@@ -584,11 +601,74 @@ static void channel_command(HvPvgLite *p, const uint32_t *table, uint32_t size, 
 
 /* The mapper's table: a u32 per 16 KB of descriptors (16 of them), physical
    address >> 12 with bit 0 meaning present. */
-const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
+static const uint8_t *descriptor(HvPvgLite *p, uint32_t mapping, uint32_t bytes) {
     uint64_t table = p->io_regs[0x10 / 8];
-    uint32_t *e = table ? hv_phys_ptr(p->m, table + (mapping / 16) * 4ull, 4) : NULL;
+    uint32_t per_page = 0x4000 / bytes;
+    uint32_t *e = table ? hv_phys_ptr(p->m, table + (mapping / per_page) * 4ull, 4) : NULL;
     if (!e || !(*e & 1)) return NULL;
-    return hv_phys_ptr(p->m, ((uint64_t)(*e & ~1u) << 12) + (mapping % 16) * 0x400ull, 0x400);
+    return hv_phys_ptr(p->m, ((uint64_t)(*e & ~1u) << 12) + (mapping % per_page) * (uint64_t)bytes, bytes);
+}
+
+/* macOS 13's descriptors are 0x200 bytes (32 to a page) with 32-bit fields: page list, fourcc, offset, offset,
+   size, width << 8 | 0x80, height << 8 | 0x80, bytes per row, bytes per element, plane count. Each plane has the
+   same fields from 0x40 on, 0x40 apart. Later systems': 0x400 bytes, 64-bit fields (what is read of them is in
+   new_descriptor). Nothing seen so far says which one a guest uses but the descriptors themselves. */
+enum { DESC_UNKNOWN, DESC_OLD, DESC_NEW };
+#define OLD_DESC 0x200
+#define NEW_DESC 0x400
+
+static int plausible(uint64_t size, uint64_t width, uint64_t height, uint64_t row) {
+    return width && height && width <= 65536 && height <= 65536 && row && row <= 1u << 24 && size >= row * height;
+}
+
+static void tell_descriptors(HvPvgLite *p, uint32_t mapping) {
+    if (p->desc_kind != DESC_UNKNOWN) return;
+    const uint8_t *n = descriptor(p, mapping, NEW_DESC), *o = descriptor(p, mapping, OLD_DESC);
+    if (n && (*(const uint32_t *)n & 1)) {
+        const uint64_t *q = (const uint64_t *)n;
+        if (plausible(q[3], q[4], q[5], q[6])) __atomic_store_n(&p->desc_kind, DESC_NEW, __ATOMIC_RELEASE);
+    }
+    if (p->desc_kind == DESC_UNKNOWN && o && (*(const uint32_t *)o & 1)) {
+        const uint32_t *w = (const uint32_t *)o;
+        if ((w[5] & 0xff) == 0x80 && (w[6] & 0xff) == 0x80 &&
+            (w[9] > 1 || plausible(w[4], w[5] >> 8, w[6] >> 8, w[7]))) {
+            __atomic_store_n(&p->desc_kind, DESC_OLD, __ATOMIC_RELEASE);
+            fprintf(stderr, "hengevm: pvg-lite: surface descriptors of the old kind (macOS 13)\n");
+        }
+    }
+}
+
+/* An old descriptor as a new one, in the calling thread's own buffer (good until its next call). */
+static const uint8_t *new_descriptor(const uint8_t *old) {
+    static _Thread_local uint64_t to[NEW_DESC / 8];
+    uint32_t w[OLD_DESC / 4];
+    uint8_t *b = (uint8_t *)to;
+    memcpy(w, old, sizeof w);
+    memset(to, 0, sizeof to);
+    ((uint32_t *)to)[0] = w[0];
+    ((uint32_t *)to)[1] = w[1];
+    to[0x18 / 8] = w[4];
+    to[0x20 / 8] = w[5] >> 8;
+    to[0x28 / 8] = w[6] >> 8;
+    to[0x30 / 8] = w[7];
+    uint32_t planes = w[9] <= 4 ? w[9] : 0;
+    b[0x3e] = (uint8_t)planes;
+    ((uint32_t *)to)[0x60 / 4] = w[2];
+    for (uint32_t i = 0; i < planes; i++) {
+        const uint32_t *q = w + (0x40 + 0x40 * i) / 4;
+        uint64_t *t = to + (0x80 + 0x80 * i) / 8;
+        t[1] = q[2];
+        t[4] = q[5] >> 8;
+        t[5] = q[6] >> 8;
+        t[6] = q[7];
+    }
+    return b;
+}
+
+const uint8_t *hv_pvg_lite_surface(HvPvgLite *p, uint32_t mapping) {
+    if (__atomic_load_n(&p->desc_kind, __ATOMIC_ACQUIRE) != DESC_OLD) return descriptor(p, mapping, NEW_DESC);
+    const uint8_t *d = descriptor(p, mapping, OLD_DESC);
+    return d ? new_descriptor(d) : NULL;
 }
 
 uint8_t *hv_pvg_lite_display_page(HvPvgLite *p) {
@@ -730,6 +810,13 @@ static void do_mapper(HvPvgLite *p) {
                 for (int k = 0; k < 64; k++) fprintf(stderr, " %08x", d[k]);
                 fprintf(stderr, "\n");
             }
+        }
+    }
+    if (p->desc_kind == DESC_UNKNOWN) {
+        uint64_t ring = p->io_regs[0], size = p->io_regs[0x8 / 8], want = p->io_regs[0x18 / 8];
+        for (uint64_t i = p->io_regs[0x20 / 8]; i < want && size; i++) {
+            uint32_t *e = hv_phys_ptr(p->m, ring + (i % size) * 16, 16);
+            if (e && e[0] == 1) tell_descriptors(p, e[1]);
         }
     }
     if (p->metal) {

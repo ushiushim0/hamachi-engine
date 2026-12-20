@@ -1553,6 +1553,8 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
         if (rt == 31) put(e, 0xd2800006u);                                           /* movz x6, #0 */
         else if (is_stolen(rt)) put(e, LDR_X(6, 28, slot_of(rt)));
         else put(e, MOV_X(6, rt));
+        put(e, 0xb27904c6u);                                                         /* orr x6, x6, #0x180 (hv_sctlr_fixed) */
+        put(e, 0x927af8c6u);                                                         /* and x6, x6, #~0x20 */
         put(e, LDR_X(7, 28, HV_CPU_SCTLR_EL1));
         put(e, 0xca000000u | 6u << 16 | 7u << 5 | 7u);                               /* eor x7, x7, x6 */
         put(e, 0xd2800000u | (1u << 5) | 15u);                                       /* movz x15, #0x0001 */
@@ -2381,8 +2383,12 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
-       the dispatcher to do it. As chain() does for the rest. */
-    for (uint32_t k = 0; k < e->nsite && !m->trace; k++) { /* tracing logs every block entry */
+       the dispatcher to do it. As chain() does for the rest. Not from a block that
+       raced a write of its page (its generation is made the one before, see lookup):
+       the blocks of that generation are from before earlier writes too. */
+    const HvRam *bram = hv_block_ram(m, b);
+    int raced = bram && __atomic_load_n(&bram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen;
+    for (uint32_t k = 0; k < e->nsite && !m->trace && !raced; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
         if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */

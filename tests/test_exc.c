@@ -8,6 +8,7 @@ DECLARE_PROGRAM(p_brk_undef);
 DECLARE_PROGRAM(p_dabt);
 DECLARE_PROGRAM(p_el0);
 DECLARE_PROGRAM(p_sysregs);
+DECLARE_PROGRAM(p_sctlr);
 DECLARE_PROGRAM(p_irq);
 DECLARE_PROGRAM(p_fptrap);
 DECLARE_PROGRAM(p_psci);
@@ -120,6 +121,11 @@ int main(void) {
         check("sysregs", "CNTV_CVAL", c.x[21], 0x123);
         check("sysregs", "CNTV_CTL ISTATUS", c.x[23], 5);
     }
+    static const TestProgram sctlr = TEST_PROGRAM(p_sctlr);
+    if (!run(&sctlr, &c, 0)) {
+        check("sctlr", "ITD, SED and CP15BEN are fixed", c.x[3], (c.x[1] | 3u << 7) & ~(1ull << 5));
+        check("sctlr", "the rest takes the value written", c.x[5], c.x[3] | 1u << 27);
+    }
     mach_timebase_info_data_t tb;
     mach_timebase_info(&tb);
     check("host", "mach_absolute_time is 24 MHz (timebase 125/3)", (uint64_t)tb.numer * 1000 + tb.denom, 125003);
@@ -167,6 +173,31 @@ int main(void) {
         memcpy(code, p->start, len);
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
+    }
+
+    /* A block made while its page is being written (code_wstart counted, code_wend not yet: see lookup) runs once:
+       it must not lead to blocks from before an earlier write, and nothing may go on leading to it. */
+    {
+        static const uint32_t w[] = {0xb4000089 /* cbz x9, 4f */, 0xd2800120 /* mov x0, #9 */, 0x14000006 /* b end */, 0xd503201f,
+                                     0xd2800020 /* 4: mov x0, #1 */, 0x14000003 /* b end */, 0xd503201f, 0xd503201f, 0xd503201f /* end */};
+        HvRam *r = hv_ram_lookup(&m, ADDR(code));
+        hv_phys_write(&m, ADDR(code), w, sizeof w);
+        TestProgram race = {"raced", NULL, code, code + 32};
+        uint32_t *at = (uint32_t *)code + 4, insn;
+        if (!run(&race, &c, 0)) check("raced", "first run", c.x[0], 1);
+        insn = 0xd2800040; /* mov x0, #2 */
+        hv_phys_write(&m, ADDR(at), &insn, 4);
+        r->code_wstart[0]++; /* a write elsewhere in the page is under way */
+        if (!run(&race, &c, 0)) check("raced", "goes to the code as written", c.x[0], 2);
+        r->code_wend[0]++;
+        insn = 0xd2800060; /* mov x0, #3 */
+        hv_phys_write(&m, ADDR(at), &insn, 4);
+        if (!run(&race, &c, 1)) check("raced", "the other way", c.x[0], 9);
+        r->code_wstart[0]++; /* the next write has looked for code here already, and found none */
+        if (!run(&race, &c, 0)) check("raced", "before that write", c.x[0], 3);
+        *at = 0xd2800080; /* mov x0, #4 */
+        r->code_wend[0]++;
+        if (!run(&race, &c, 0)) check("raced", "after that write", c.x[0], 4);
     }
 
     printf("%d checks, %d failures\n", checks, failures);

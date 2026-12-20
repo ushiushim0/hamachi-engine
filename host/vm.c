@@ -259,7 +259,14 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
     sigaction(SIGBUS, &ill, &prior_bus);
     sigaction(SIGSEGV, &ill, &prior_segv);
     signal(SIGPIPE, SIG_IGN); /* a guest connection closing at the far end must not end the machine */
-    if (hv_disk_open(&disk, c->disk, 0, 0) != 0)
+    /* A Mac that restarts is started again in a new process while the one before may still be ending
+       (a machine's memory takes a moment to give back): its lock on the disk is waited for, 4 s at most. */
+    int opened = hv_disk_open(&disk, c->disk, 0, 0);
+    for (int i = 0; opened != 0 && errno == EBUSY && i < 40; i++) {
+        usleep(100000);
+        opened = hv_disk_open(&disk, c->disk, 0, 0);
+    }
+    if (opened != 0)
         return fail(err, errlen, errno == EBUSY ? "The disk image is in use by another running machine." : "Cannot open the disk image.");
     if (hv_disk_open(&aux, c->aux, c->aux_offset ? c->aux_offset : 16384, 0) != 0)
         return fail(err, errlen, "Cannot open the auxiliary storage.");

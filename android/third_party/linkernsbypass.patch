@@ -1,0 +1,85 @@
+diff --git a/android_linker_ns.cpp b/android_linker_ns.cpp
+index 3bd5899..915d57c 100644
+--- a/android_linker_ns.cpp
++++ b/android_linker_ns.cpp
+@@ -153,14 +153,21 @@ __attribute__((constructor)) static void resolve_linker_symbols() {
+ 
+         // dlopen is just a wrapper for __loader_dlopen that passes the return address as the third arg hence we can just walk it to find __loader_dlopen
+         auto blInstr{reinterpret_cast<BranchLinked *>(&dlopen)};
+-        while (!blInstr->Verify())
++        int guard = 0;
++        while (guard < 64 && !blInstr->Verify()) {
+             blInstr++;
++            guard++;
++        }
++        if (!blInstr->Verify())
++            return static_cast<loader_dlopen_t>(nullptr);
+ 
+         return reinterpret_cast<loader_dlopen_t>(blInstr + blInstr->offset);
+     }()};
++    if (!loader_dlopen)
++        return;
+ 
+-    // Protect the loader_dlopen function to remove the BTI attribute (since this is an internal function that isn't intended to be jumped indirectly to)
+-    mprotect(align_ptr(reinterpret_cast<void *>(&loader_dlopen)), getpagesize(), PROT_WRITE | PROT_READ | PROT_EXEC);
++    // Protect the loader_dlopen target page (not the stack slot) to remove BTI execute-only attribute if needed.
++    mprotect(align_ptr(reinterpret_cast<void *>(loader_dlopen)), getpagesize(), PROT_READ | PROT_EXEC);
+ 
+     // Passing dlopen as a caller address tricks the linker into using the internal unrestricted namespace letting us access libraries that are normally forbidden in the classloader namespace imposed on apps
+     auto ldHandle{loader_dlopen("ld-android.so", RTLD_LAZY, reinterpret_cast<void *>(&dlopen))};
+diff --git a/elf_soname_patcher.cpp b/elf_soname_patcher.cpp
+index db619ab..fce8c92 100644
+--- a/elf_soname_patcher.cpp
++++ b/elf_soname_patcher.cpp
+@@ -22,25 +22,31 @@ bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch
+ 
+     // Map the memory so we can read our elf into it
+     auto mappedLib{reinterpret_cast<uint8_t *>(mmap(nullptr, libStat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, targetFd, 0))};
+-    if (!mappedLib)
++    if (mappedLib == MAP_FAILED)
+         return false;
+ 
+     int libFd{open(libPath, O_RDONLY)};
+-    if (libFd == false)
++    if (libFd < 0) {
++        munmap(mappedLib, libStat.st_size);
+         return false;
++    }
+ 
+     // Read lib elf into target file
+-    if (read(libFd, mappedLib, libStat.st_size) != libStat.st_size)
++    if (read(libFd, mappedLib, libStat.st_size) != libStat.st_size) {
++        close(libFd);
++        munmap(mappedLib, libStat.st_size);
+         return false;
++    }
+ 
+     // No longer needed
+     close(libFd);
+ 
++    bool ok = false;
+     auto eHdr{reinterpret_cast<ElfW(Ehdr) *>(mappedLib)};
+     auto sHdrEntries{reinterpret_cast<ElfW(Shdr) *>(mappedLib + eHdr->e_shoff)};
+ 
+     // Iterate over section headers to find the .dynamic section
+-    for (ElfW(Half) i{}; i < eHdr->e_shnum; i++) {
++    for (ElfW(Half) i{}; i < eHdr->e_shnum && !ok; i++) {
+         auto &sHdr{sHdrEntries[i]};
+         if (sHdr.sh_type == SHT_DYNAMIC) {
+             auto strTab{reinterpret_cast<char *>(mappedLib + sHdrEntries[sHdr.sh_link].sh_offset)};
+@@ -57,11 +63,13 @@ bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch
+                     for (; soname[charIdx] != 0 && sonamePatch[charIdx] != 0; charIdx++)
+                         soname[charIdx] = sonamePatch[charIdx];
+ 
+-                    return true;
++                    ok = true;
++                    break;
+                 }
+             }
+         }
+     }
+ 
+-    return false;
++    munmap(mappedLib, libStat.st_size);
++    return ok;
+ }

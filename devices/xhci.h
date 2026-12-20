@@ -21,6 +21,7 @@
 #define HV_XHCI_REPORTS 1024
 #define HV_XHCI_REPORT_MAX 64
 #define HV_XHCI_TOUCH_MAX 10
+#define HV_XHCI_HELD 1024 /* events that wait for room in a full event ring */
 
 typedef struct HvTouchPoint {
     uint8_t id;
@@ -43,6 +44,7 @@ typedef struct HvXhci {
     HvXhciRing cmd;
     int cmd_running;
     uint32_t portsc[HV_XHCI_PORTS];
+    uint64_t reset_end[HV_XHCI_PORTS]; /* when a port's reset is over (24 MHz ticks), or 0 */
     /* interrupters and their event rings (macOS's driver wants at least three) */
     struct HvXhciIntr {
         uint32_t iman, imod, erstsz;
@@ -50,6 +52,8 @@ typedef struct HvXhci {
         uint64_t seg_base;  /* current event ring segment */
         uint32_t seg_size, seg_index, index;
         int pcs;
+        uint32_t held[HV_XHCI_HELD][4]; /* TRBs without their cycle bit, oldest at hhead */
+        uint32_t hhead, htail;
     } intr[HV_XHCI_INTRS];
     int slot_used[HV_XHCI_SLOTS + 1];
     int slot_dev[HV_XHCI_SLOTS + 1]; /* 1 + the device a slot was addressed for, or 0 */

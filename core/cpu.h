@@ -317,4 +317,11 @@ static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
 }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
 
+/* What SCTLR_EL1 holds after `v` is written to it: without AArch32 at EL0 (as on every Apple chip) ITD and
+   SED (bits 7, 8) are always 1 and CP15BEN (bit 5) is always 0. macOS 13 compares the register with that
+   value on each return to user space, and spins forever when it differs. */
+static inline uint64_t hv_sctlr_fixed(uint64_t v) {
+    return (v | 3ull << 7) & ~(1ull << 5);
+}
+
 #endif

@@ -6,7 +6,9 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #define DISK_IO_CHUNK (128u << 20)
@@ -15,15 +17,36 @@
 #include <string.h>
 
 /* HV_DISK_OVERLAY=1: a test run of a machine whose image another one may be using. The image opens
-   read-only and unlocked; written 4 KB blocks live in memory (an open-addressing table), and reads
-   see them. Nothing reaches the file. */
+   read-only and unlocked; written 4 KB blocks live beside it (found by an open-addressing table), and
+   reads see them. Nothing reaches the file. The blocks come from slabs of a deleted temporary file, so
+   the system can write them out (one malloc per block ran out of mappings after some 300 MB). */
 #define OV_BLOCK 4096u
+#define OV_SLAB (64u << 20)
 typedef struct HvDiskOverlay {
     pthread_mutex_t lock;
     uint64_t *keys; /* block + 1; 0: empty */
     uint8_t **data;
     size_t cap, used;
+    int fd; /* the temporary file; -1: memory */
+    uint64_t slabs;
+    uint8_t *slab;
+    size_t left; /* bytes of the slab not given out */
 } HvDiskOverlay;
+
+static uint8_t *ov_block(HvDiskOverlay *o) {
+    if (!o->left) {
+        void *m = MAP_FAILED;
+        if (o->fd >= 0 && ftruncate(o->fd, (off_t)((o->slabs + 1) * OV_SLAB)) == 0)
+            m = mmap(NULL, OV_SLAB, PROT_READ | PROT_WRITE, MAP_SHARED, o->fd, (off_t)(o->slabs * OV_SLAB));
+        if (m == MAP_FAILED) m = mmap(NULL, OV_SLAB, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m == MAP_FAILED) return NULL;
+        o->slabs++;
+        o->slab = m;
+        o->left = OV_SLAB;
+    }
+    o->left -= OV_BLOCK;
+    return o->slab + o->left;
+}
 
 static size_t ov_slot(HvDiskOverlay *o, uint64_t blk) {
     size_t i = (size_t)((blk + 1) * 0x9E3779B97F4A7C15ull) & (o->cap - 1);
@@ -64,6 +87,10 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
         d->ov = calloc(1, sizeof *d->ov);
         if (!d->ov) return -1;
         pthread_mutex_init(&d->ov->lock, NULL);
+        char tmp[1024];
+        snprintf(tmp, sizeof tmp, "%s.overlay-XXXXXX", path);
+        d->ov->fd = mkstemp(tmp);
+        if (d->ov->fd >= 0) unlink(tmp);
         readonly = 1;
     }
     d->fd = open(path, readonly ? O_RDONLY : O_RDWR);
@@ -159,7 +186,7 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
             uint8_t *s = ov_find(o, b);
             if (!s) {
                 if ((o->used + 1) * 4 > o->cap * 3 && ov_grow(o) != 0) { r = -1; break; }
-                s = malloc(OV_BLOCK);
+                s = ov_block(o);
                 if (!s) { r = -1; break; }
                 /* A partly written block starts as the image's. */
                 if ((b * OV_BLOCK < off || (b + 1) * OV_BLOCK > off + len) &&

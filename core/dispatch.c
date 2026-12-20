@@ -1087,6 +1087,9 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
+    /* A block that raced a write of its page runs once (see lookup): no exit may lead to it for good. */
+    const HvRam *bram = hv_block_ram(m, b);
+    if (bram && __atomic_load_n(&bram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen) return;
     uint64_t expected = 0;
     if (!__atomic_compare_exchange_n(slot, &expected, (uint64_t)(uintptr_t)b->code, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
@@ -1223,6 +1226,7 @@ static int run_loop(HvCpu *cpu, int one) {
     uint64_t chain_pc = 0;    /* where that exit was going, and in which state */
     uint32_t chain_flags = 0;
     uint32_t last_reason = HV_EXIT_BRANCH;
+    int kicked = 0;           /* asked to leave since the devices were last serviced */
     hv_self = cpu;
     unpark(cpu);
     for (;;) {
@@ -1232,6 +1236,9 @@ static int run_loop(HvCpu *cpu, int one) {
             prev_b = NULL;
             continue;
         }
+        /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. Cleared
+           before the requests are read: one posted in between keeps its exit_req. */
+        kicked |= __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_SEQ_CST) != 0;
         hv_cpu_process_requests(cpu);
         if (cpu->halted) return HV_EXIT_HALT;
         if (cpu->off) {
@@ -1241,8 +1248,6 @@ static int run_loop(HvCpu *cpu, int one) {
             last_reason = HV_EXIT_EXCEPTION;
             continue;
         }
-        /* Someone asked the CPU to leave (the 1 ms kicker, a device, an invalidation): service devices now. */
-        int kicked = __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_RELAXED) != 0;
         if (kicked && m->big_lock_on) {
             /* Give another CPU its turn. Whatever it does in between may touch
                what this CPU's exclusive monitor watches, so the monitor clears. */
@@ -1258,6 +1263,7 @@ static int run_loop(HvCpu *cpu, int one) {
             cpu->timer_due = next_due;
         }
         int why = pending_chain ? 0 : kicked ? 1 : last_reason != HV_EXIT_BRANCH ? 2 : 5;
+        kicked = 0;
         if (hv_check_interrupts(cpu)) {
             pending_chain = NULL;
             why = 3;
