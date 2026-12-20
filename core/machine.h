@@ -343,6 +343,7 @@ typedef struct HvMachine {
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
     uint64_t vclock_wfi_ticks; /* HV_VCLOCK: cumulative WFI host ticks across vCPUs */
+    uint64_t id;               /* unique per initialized HvMachine (thread-local chunk keying) */
 } HvMachine;
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {

@@ -132,18 +132,33 @@ process loads only one of them.
 
 Codename Hiramasa, decided 2026-12-20: 0.2.0-beta next, then 0.2.0. Development builds call themselves "0.2.0 dev-beta (Hiramasa)".
 
-**The measure: opening apps** (2026-12-20). A script in the Mac opens Calculator, TextEdit, System Settings and Activity Monitor and takes the seconds until the
-window is there. Settings are switched live in one boot, in the order A B B A, 3 rounds each, the first round of each left out (the switch empties the code
-region). Sums of the four means are 13-20 s; one pair of runs is good to about 10 %, so repeat anything closer than that.
+**The measure: opening apps** (2026-12-20). A script in the Mac opens Calculator, TextEdit, System Settings and Activity Monitor, three rounds, and takes the seconds
+until the window is there. Every run starts from the same saved desktop (`HV_DISK_OVERLAY=1 HV_STATE_ANY_BUILD=1 HV_STATE_FROM=<file>`: the state is kept, the clock does not move on), about
+100 s a run with the CPU counters of the whole run; equal settings differ by 2-3 %. Before this (switches changed live in one boot) the noise was 6-10 %, and several first results of that
+day did not hold: HV_COLD_SMALL's -16 % is 4 %, the hot tier's "login in 16 s" meant nothing. Let the phone come to rest first: heat and the clock it allows move the measure more than any switch.
 
-| switch | off | on | |
-|---|---|---|---|
-| HV_COLD_SMALL (cold parts in side tables) | 16.4 s | 13.7 s | -16 %, 4 values an app; to be repeated |
-| HV_AFFINITY=1 / 2 (guest CPUs off the two fastest cores) | 17.8 s | 19.9 / 19.5 s | slower: the six other cores clock higher (2.7-2.9 against 2.0-2.6 GHz) but do less a cycle (IPC 0.95-1.14 against 1.25-1.57) |
-| HV_AFFINITY=3 (guest CPUs 0 and 1 on the two fastest) | 17.8 s | 16.4 s | within the noise; left at 0 |
+| switch | sum of 3 rounds | |
+|---|---|---|
+| defaults of v0.1.5.3 | 51.6 s (6 runs) | |
+| HV_COLD_SMALL (cold parts in side tables) | 49.6 s (6 runs) | on by default since |
+| HV_FAR_ADRP, HV_HOIST_CHECK, HV_IJC_HOT2 | 50.1-52.3 s | no gain shown |
+| HV_WFI_SPIN=200 | 48.6 s against 47.8 s (3 runs each, with COLD_SMALL) | no gain, 5 % more cycles |
+| HV_HOT_TIER (hiramasa-hot2: PC samples, chain order, no copies) | 54.6-60.7 s | slower in every form; shelved |
+| HV_AFFINITY=1 / 2 (guest CPUs off the two fastest cores; older measure) | 17.8 -> 19.9 / 19.5 s | slower: higher clock, less done a cycle |
 
-The guest's CPU threads wander between the two clusters (no shared L2) every few seconds.
+**What the hot tier found**: an interrupt let through by `MSR DAIFClr` could be skipped when the exit behind it was chained; the kernel's idle loop then spun (30 % more instructions). Fixed
+here too (OOL_IRQ).
 
-**The hot tier** (HV_HOT_TIER, branch hiramasa-hot, docs/HOT-TIER.md there): the blocks that run most are translated again into one dense region. First boot on
-2026-12-20: macOS 27.2 reaches the login window in 16 s (20 s without it; one run each) and logs in. It held only 1,410 blocks, 0.4 MB, as a build saw just the last
-~2,000 samples; being changed to collect all the time.
+**Where the CPU goes while apps open** (samples, 2026-12-20): translated code 74 %, the engine 24 %, of it 11 % for indirect branches that missed (tags are per process: 90 % of the refills are
+code of the shared region). Inside macOS, of 142 CPU seconds: WindowServer 20.5, ColorSync 20.4 (next paragraph), iconservicesagent 6, tccd 5, BiomeAgent 5.
+
+**One branch cache for the shared region in every process** (HV_SR_IJC, branch hiramasa-sr, off): every process whose 32 MB chunks of shared code have the same level 2
+descriptors uses one tag for them. It works (107 of 128 chunks, no wrong target in 100 s of checking every hit that passes C) and halves the refills (200K to 100K a second), but the time stays in the noise: 47.6 and 50.8 s with it (the second after its last change), 49.5 s without (one run). What
+the refills save (4.7 -> 3.1 % of CPU) the thunk of direct branches to other pages costs again (3.1 -> 4.9 %). Those branches, never chained and looked up 10 million times a second, are the next thing to
+look at: inside shared code they could be chained for good. Third idea for this cache without a gain. tests/test_sr_ijc.c does not fit the last rules (2 failures, then it hangs).
+
+**The display's identity** (fixed 2026-12-20, devices/pvg_lite.c). macOS's display driver makes up a random UUID at each start unless the display's page holds one as text at +0xa74. ColorSync keeps
+a record of every display it ever saw in /Library/Caches/ColorSync/com.apple.colorsync.devices and reads the whole list for each request, so every boot made the Mac a little slower: with 130 records 120 ms a
+request, 2.1 s of CPU in 40 s at idle (0.03 s with the list removed), and 20 % more instructions, 9 % more cycles while apps open. The seconds until the apps are open did not change. Records already there stay:
+`sudo rm /Library/Caches/ColorSync/com.apple.colorsync.devices` in the Mac clears them (tried on a throw-away disk). 15.6's driver has no such field; which version brought it is not known.
++0x60 = 1 in that page leaves the UUID out, and 27.2 then shows nothing.

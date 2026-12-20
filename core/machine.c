@@ -135,6 +135,8 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
     hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0;
     hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
+    static uint64_t next_machine_id;
+    m->id = __atomic_add_fetch(&next_machine_id, 1, __ATOMIC_RELAXED);
     if (hv_knob[HV_K_VCLOCK]) hv_vclock_init();
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two

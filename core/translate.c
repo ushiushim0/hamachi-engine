@@ -2586,6 +2586,7 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
 /* Each CPU places code in its own 1 MB at a time: one in the segment being filled, one in the keep area. */
 typedef struct {
     HvMachine *m;
+    uint64_t m_id; /* a new machine may sit at a freed one's address */
     uint64_t gen;
     uint32_t *hot, *cold;
     uint32_t *tramp;
@@ -2673,7 +2674,7 @@ static int chunk_take(HvMachine *m, int keep, uint32_t hot, uint32_t cold, uint3
     /* Moving on to the next segment ends the segment chunks (jit_gen), to the next keep segment or a full flush
        both (keep_gen too). */
     uint64_t gen = keep ? __atomic_load_n(&m->keep_gen, __ATOMIC_SEQ_CST) : __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    if (c->cs_on != cs_on || c->m != m || c->gen != gen || !c->hot ||
+    if (c->cs_on != cs_on || c->m != m || c->m_id != m->id || c->gen != gen || !c->hot ||
         (size_t)(c->cold - c->hot) < (size_t)hot + cold || (cs_on && (c->cs_cap - c->cs_used) < ncsites)) {
         size_t area = keep ? m->kseg_words : m->seg_words;
         size_t need = (size_t)hot + cold + (cs_on ? CHUNK_TRAMP_WORDS : 0);
@@ -2707,7 +2708,7 @@ static int chunk_take(HvMachine *m, int keep, uint32_t hot, uint32_t cold, uint3
             c->hot = NULL;
             return -1;
         }
-        c->m = m, c->gen = gen, c->hot = p, c->cs_on = cs_on;
+        c->m = m, c->m_id = m->id, c->gen = gen, c->hot = p, c->cs_on = cs_on;
         if (cs_on) {
             c->tramp = p + want - CHUNK_TRAMP_WORDS;
             c->cold = c->tramp;
