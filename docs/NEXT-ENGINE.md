@@ -157,6 +157,9 @@ descriptors uses one tag for them. It works (107 of 128 chunks, no wrong target 
 the refills save (4.7 -> 3.1 % of CPU) the thunk of direct branches to other pages costs again (3.1 -> 4.9 %). Those branches, never chained and looked up 10 million times a second, are the next thing to
 look at: inside shared code they could be chained for good. Third idea for this cache without a gain. tests/test_sr_ijc.c does not fit the last rules (2 failures, then it hangs).
 
+**Open: one launch that waited 22 s** (2026-12-20, the last run of the day, defaults). Activity Monitor, second round, 21.9 s instead of 3-4; the only one in 54 runs (648 launches). The guest was mostly
+idle meanwhile (3.5 of 4 CPUs in WFI, 930 interrupts a second), no error in the log: something waited for an answer, in macOS (`open` right after `pkill`) or because the engine lost a wakeup. Not looked into.
+
 **The display's identity** (fixed 2026-12-20, devices/pvg_lite.c). macOS's display driver makes up a random UUID at each start unless the display's page holds one as text at +0xa74. ColorSync keeps
 a record of every display it ever saw in /Library/Caches/ColorSync/com.apple.colorsync.devices and reads the whole list for each request, so every boot made the Mac a little slower: with 130 records 120 ms a
 request, 2.1 s of CPU in 40 s at idle (0.03 s with the list removed), and 20 % more instructions, 9 % more cycles while apps open. The seconds until the apps are open did not change. Records already there stay:
