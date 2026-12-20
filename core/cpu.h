@@ -86,6 +86,9 @@ typedef struct HvCpu {
     uint64_t ijc_tab[16];    /* 0x440: each flags value's branch-cache table (ijc + flags * table size) */
     uint64_t gaddend[4];     /* 0x4c0: host addends of the pages groups of accesses on one base register were checked in (translate_mem) */
     uint64_t xjump_thunk;    /* 0x4e0: hv_xjump_thunk */
+    uint64_t slots_ptr;      /* 0x4e8: m->slots (HV_COLD_SMALL) */
+    uint64_t slot_target_ptr;/* 0x4f0: m->slot_target (HV_COLD_SMALL) */
+    uint64_t cold_helper_thunk; /* 0x4f8: hv_cold_helper_thunk */
     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.
        Bits 63..48, as ijc_salt; a new value empties that half of the tables. */
     uint64_t ret_salt[2] __attribute__((aligned(128)));
@@ -101,6 +104,10 @@ typedef struct HvCpu {
     uint64_t cpacr_el1;      /* 0x548 */
     uint64_t vbar_el1;       /* 0x550 */
     uint64_t cntkctl_el1;    /* 0x558 */
+    uint64_t chain_idx_thunk;/* 0x560: hv_chain_idx_thunk */
+    uint64_t ret_miss_thunk; /* 0x568: hv_ret_miss_thunk */
+    uint64_t ijc_miss_thunk; /* 0x570: hv_ijc_miss_thunk */
+    uint64_t jit_base;       /* 0x578: m->jit.base */
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -218,6 +225,9 @@ typedef struct HvCpu {
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
+#define HV_CPU_SLOTS       0x4e8
+#define HV_CPU_SLOT_TARGET 0x4f0
+#define HV_CPU_COLD_HELPER_THUNK 0x4f8
 #define HV_CPU_VDELTA      0x518
 #define HV_CPU_TCR_EL1     0x520
 #define HV_CPU_TTBR0_EL1   0x528
@@ -227,6 +237,10 @@ typedef struct HvCpu {
 #define HV_CPU_CPACR_EL1   0x548
 #define HV_CPU_VBAR_EL1    0x550
 #define HV_CPU_CNTKCTL_EL1 0x558
+#define HV_CPU_CHAIN_IDX_THUNK 0x560
+#define HV_CPU_RET_MISS_THUNK  0x568
+#define HV_CPU_IJC_MISS_THUNK  0x570
+#define HV_CPU_JIT_BASE        0x578
 
 /* Indirect-branch cache: one table per block-flags value, 64K entries of 16 bytes,
    indexed by ((va ^ va >> 16) >> 2) so code at the same offset in different pages spreads out. */
@@ -260,6 +274,13 @@ _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slots_ptr) == HV_CPU_SLOTS, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, slot_target_ptr) == HV_CPU_SLOT_TARGET, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, cold_helper_thunk) == HV_CPU_COLD_HELPER_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, chain_idx_thunk) == HV_CPU_CHAIN_IDX_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ret_miss_thunk) == HV_CPU_RET_MISS_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, ijc_miss_thunk) == HV_CPU_IJC_MISS_THUNK, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, jit_base) == HV_CPU_JIT_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tpidr_el0) == HV_CPU_TPIDR_EL0, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, daif) == HV_CPU_DAIF, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, far_el1) == HV_CPU_FAR_EL1, "HvCpu layout");

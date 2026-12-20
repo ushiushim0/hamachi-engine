@@ -97,6 +97,7 @@ typedef struct HvStats {
     uint64_t dev_waits, dev_wait_ticks; /* device lock taken while another CPU held it */
     uint64_t tr_waits, tr_wait_ticks;   /* translation lock likewise */
     uint64_t words_inline, words_ool, words_pool; /* translated code size by part */
+    uint64_t words_hot, words_cold; /* translated hot (no pool) and cold (with pool) words */
     uint64_t refills;
     uint64_t ijc_light;       /* branch-cache misses resolved without the dispatcher (hv_ijc_resolve) */         /* TLB misses filled by the light path (hv_tlb_refill) */
     uint64_t stash_saves, stash_hits, stash_entries; /* user TLB entries kept across process switches */
@@ -147,6 +148,8 @@ typedef struct HvStats {
     uint64_t code_writes_spared, code_reads_raced; /* writes to code pages that missed the code (HV_CODE_MASK); translations not kept for one */           /* code pages written: by EL0, by EL1, by a device or no CPU */
     uint64_t retrans_va, retrans_vapa, retrans_pa, retrans_pa_at[3]; /* translations of a VA (VA+PA, PA+flags) translated before: diagnostics */
     uint64_t helper[16];      /* by HV_OP_* */
+    uint64_t group_why[8];    /* HV_OP_GROUP_MEM: first_cross, two_pages, last15, ro_mixed, fault, code_page, mmio_watch, small_other */
+    uint64_t group_degrouped; /* HV_COLD_SMALL: group sites re-translated without grouping */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
@@ -288,6 +291,13 @@ typedef struct HvMachine {
     uint32_t *slot_xpa;
     uint32_t *xnext, nxchained;
     uint32_t nslots;
+    /* HV_COLD_SMALL: non-executable side tables, lazily allocated when HV_COLD_SMALL is enabled. */
+    uint64_t *slot_target;
+    struct HvColdSite *cold_sites;
+    uint32_t max_cold_sites, seg_csites, kseg_csites;
+#define HV_MAX_GRP_PATCHES 4096
+    struct HvGrpPatch { uint32_t b_off, orig_insn, cs_idx, target_off; } *grp_patches;
+    uint32_t ngrp_patches;
     /* The JIT region: HV_SEGS segments filled in turn, then the keep area (the top HV_KEEP percent), for the
        kernel's code. When the segment being filled is full the next one is emptied and filled (hv_flush_segment),
        so only the oldest code goes, an HV_SEGS-th of it, and code still in use is soon translated again into the
@@ -301,12 +311,14 @@ typedef struct HvMachine {
     size_t seg_words, seg_used;
     uint64_t seg_filled;     /* bit per segment: holds code from before (emptying it has work to do) */
     uint32_t seg_nslots[HV_MAX_SEGS];
+    uint32_t seg_ncsites[HV_MAX_SEGS];
     size_t keep_base, keep_end, keep_used; /* keep_used: in the keep segment being filled */
     uint32_t keep_gen;       /* full flushes and keep segments emptied, as threads' keep chunks see them */
     uint32_t nkseg, kseg_cur, kseg_slots;
     size_t kseg_words;
     uint64_t kseg_filled;
     uint32_t kseg_nslots[HV_MAX_KSEGS];
+    uint32_t kseg_ncsites[HV_MAX_KSEGS];
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
     int ncpus;
@@ -329,6 +341,7 @@ typedef struct HvMachine {
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
+    uint64_t vclock_wfi_ticks; /* HV_VCLOCK: cumulative WFI host ticks across vCPUs */
 } HvMachine;
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
@@ -395,8 +408,9 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_FAR_ADRP, HV_K_IJC_HOT2, HV_K_VCLOCK, HV_K_COLD_SMALL, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
+int hv_cold_small_alloc(HvMachine *m);
 
 /* HV_SHARE: user code outside the shared region (dyld, programs: ASLR slides them in every process) is translated once
    per physical page, at the page's canonical VA. The VA a block of this code is keyed and translated at, for code at

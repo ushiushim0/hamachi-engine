@@ -25,7 +25,20 @@ enum {
     HV_OP_WFI,
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
     HV_OP_EMUL,        /* an instruction this host CPU lacks (core/emulate.h), done in C */
+    HV_OP_GROUP_MEM,   /* HV_COLD_SMALL: failed group TLB check emulated directly, then resumes at pc + 4 */
 };
+_Static_assert(HV_OP_GROUP_MEM == 13, "host/enter.S OP_GROUP_MEM must match");
+
+/* HV_COLD_SMALL: 32-byte non-executable side-table entry indexed per chunk (lsl #5).
+   For xjump sites, x7 = &site + 16 matches _hv_xjump_thunk's {flags|check, 0, target}. */
+typedef struct HvColdSite {
+    HvHelperInfo info;    /* +0: pc (8B), +8: insn (4B), +12: op (4B) */
+    uint32_t join_off;    /* +16: hv_jit_off of resume point; for xjump: flags | (check<<31) */
+    uint32_t retry_off;   /* +20: hv_jit_off of retry point (TLB refill), or 0 (xjump pad=0) */
+    uint32_t recheck_off; /* +24: hv_jit_off of o->at+1 (recheck), or low 32 of xjump target */
+    uint32_t meta;        /* +28: recheck meta (table|store|adj_neg|tmajor), or high 32 of xjump target */
+} HvColdSite;
+_Static_assert(sizeof(HvColdSite) == 32, "HvColdSite must be 32 bytes");
 
 #define HV_MAX_BLOCK_INSNS 128
 
@@ -38,10 +51,17 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
    thread's buffer (no lock needed), then place it in the JIT region (under the
    translation lock). place returns -1 if the region is full. */
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
+int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
 uint32_t hv_translate_last_words(void);
 #define HV_CHAIN_FAR_WORDS 4 /* a chainable exit's far jump, just before its stub */
+#define HV_CHAIN_FAR_ADRP_WORDS 3 /* HV_FAR_ADRP: adrp+add+br far jump, just before its stub */
+extern int hv_far_adrp; /* latched from hv_knob[HV_K_FAR_ADRP] in init_rest and hv_flush_blocks (STW) */
+extern int hv_cold_small; /* latched from hv_knob[HV_K_COLD_SMALL] in init_rest and hv_flush_blocks (STW) */
+int hv_encode_far_adrp(uint32_t out[3], const uint32_t *rx_far, const uint32_t *target);
 uint32_t hv_translate_last_read(const HvBlock *b);
+uint32_t hv_translate_last_hot_words(void);
+uint32_t hv_translate_last_cold_words(void);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
 

@@ -32,8 +32,16 @@
 #define CPU_IJC_SALT 0x3d8
 #define CPU_IJC_TAB 0x440
 #define CPU_MISS_SITE 0x3e8
+#define CPU_SLOTS 0x4e8
+#define CPU_SLOT_TARGET 0x4f0
+#define CPU_COLD_HELPER_THUNK 0x4f8
 #define CPU_VDELTA 0x518
+#define CPU_CHAIN_IDX_THUNK 0x560
+#define CPU_RET_MISS_THUNK 0x568
+#define CPU_IJC_MISS_THUNK 0x570
+#define CPU_JIT_BASE 0x578
 #define IJC_BITS 18
+#define OP_GROUP_MEM 13
 
     .text
     .p2align 2
@@ -44,6 +52,10 @@
     .globl _hv_chain_thunk
     .globl _hv_ijc_thunk
     .globl _hv_xjump_thunk
+    .globl _hv_chain_idx_thunk
+    .globl _hv_cold_helper_thunk
+    .globl _hv_ret_miss_thunk
+    .globl _hv_ijc_miss_thunk
     .globl _hv_fp_enter
     .globl _hv_fp_leave
 
@@ -431,6 +443,307 @@ _hv_xjump_thunk:
     sub x0, x0, #1
 8:  str x0, [x28, #CPU_PC]
     str xzr, [x28, #CPU_MISS_SITE]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_chain_idx_thunk: HV_COLD_SMALL chainable exit slow side. w15 = slot index.
+_hv_chain_idx_thunk:
+    ldr w7, [x28, #CPU_EXIT_REQ]
+    cbnz w7, 1f
+    ldr x6, [x28, #CPU_SLOTS]
+    add x6, x6, x15, lsl #3
+    ldr x7, [x6]
+    cbz x7, 2f
+    br x7
+2:  str x6, [x28, #CPU_LAST_STUB]
+1:  stp x0, x1, [x28]
+    ldr x0, [x28, #CPU_SLOT_TARGET]
+    ldr x0, [x0, x15, lsl #3]
+    tbz x0, #0, 3f
+    sub x0, x0, #1
+    ldr x1, [x28, #CPU_VDELTA]
+    add x0, x0, x1
+3:  str x0, [x28, #CPU_PC]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_cold_helper_thunk: HV_COLD_SMALL shared slow path for OOL_SLOW, OOL_GROUP,
+// OOL_SYS and OOL_MRS. x6 = HvColdSite *, x7 = guest VA (for mem/group).
+// Guest x30 and NZCV are live on entry.
+_hv_cold_helper_thunk:
+    // Part A: fast recheck for accesses in a page's last 15 bytes.
+    ldr w15, [x6, #24]
+    cbz w15, Lcold_try_refill
+    str x6, [x28, #0x130]
+    ldr w15, [x6, #28]            // meta: bits 1..0 table, 2 store, 7..3 (16-bytes), 8 tmajor
+    ubfx x6, x7, #14, #14
+    tbz w15, #8, Lcold_rc_slotmajor
+    add x6, x28, x6, lsl #5
+    and x15, x15, #3
+    add x6, x6, x15, lsl #19
+    str x6, [x28, #CPU_REFILL_RET] // T for hot code (tmajor=1)
+    b Lcold_rc_check
+Lcold_rc_slotmajor:
+    add x6, x28, x6, lsl #7
+    str x6, [x28, #CPU_REFILL_RET] // T for hot code (tmajor=0, without table*32)
+    and x15, x15, #3
+    add x6, x6, x15, lsl #5
+Lcold_rc_check:
+    ldr x15, [x28, #0x130]
+    ldr w15, [x15, #28]
+    tbnz w15, #2, 1f
+    ldr x15, [x6, #0x580]
+    b 2f
+1:  ldr x15, [x6, #0x588]
+2:  sub x15, x7, x15
+    ldr x6, [x28, #0x130]
+    ldr w6, [x6, #28]
+    ubfx x6, x6, #3, #5
+    sub x15, x15, x6
+    lsr x15, x15, #14
+    cbnz x15, Lcold_rc_miss
+    ldr x6, [x28, #0x130]
+    ldr w15, [x6, #24]
+    sub w15, w15, #1
+    ldr x6, [x28, #CPU_JIT_BASE]
+    add x15, x6, x15, lsl #2
+    mov x6, x7                    // A = addr
+    ldr x7, [x28, #CPU_REFILL_RET] // T
+    br x15
+Lcold_rc_miss:
+    ldr x6, [x28, #0x130]
+
+    // Part B: fast hv_tlb_refill for OOL_SLOW and OOL_GROUP.
+Lcold_try_refill:
+    ldr w15, [x6, #12]
+    ubfx w15, w15, #8, #11
+    cbz w15, Lcold_full_helper
+    ldr w15, [x6, #12]
+    and w15, w15, #0xff
+    sub w15, w15, #OP_GROUP_MEM
+    cbnz w15, Lcold_do_refill
+    // Group: if de-grouped via far redirect (join_off != 0), jump straight to B_plain.
+    ldr w15, [x6, #16]
+    cbz w15, Lcold_grp_span
+    sub w15, w15, #1
+    ldr x7, [x28, #CPU_JIT_BASE]
+    add x15, x7, x15, lsl #2
+    isb
+    br x15
+Lcold_grp_span:
+    // Group: skip refill if the span crosses a 16 KB page or enters its last 15 bytes.
+    str x6, [x28, #0x130]
+    ldr w15, [x6, #12]
+    lsr w15, w15, #19
+    and x6, x7, #0x3fff
+    add x6, x6, x15
+    sub x6, x6, #1
+    lsr x6, x6, #14
+    mov x15, x6
+    ldr x6, [x28, #0x130]
+    cbnz x15, Lcold_full_helper
+Lcold_do_refill:
+    str x30, [x28, #240]
+    str x6, [x28, #0x130]
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x7
+    ldr w2, [x6, #12]
+    ubfx w2, w2, #8, #11
+    bl _hv_tlb_refill
+    mov w7, w0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x6, [x28, #0x130]
+    cbnz w7, Lcold_full_x30_saved
+    ldr w15, [x6, #20]            // retry_off
+    sub w15, w15, #1
+    ldr x6, [x28, #CPU_JIT_BASE]
+    add x15, x6, x15, lsl #2
+    ldr x30, [x28, #240]
+    br x15
+
+    // Part C: full C helper via _hv_helper_entry.
+Lcold_full_helper:
+    str x30, [x28, #240]
+Lcold_full_x30_saved:
+    stp x0, x1, [x28]
+    ldr w15, [x6, #12]
+    and w15, w15, #0xff
+    sub w15, w15, #OP_GROUP_MEM
+    cbz w15, 1f                    // OP_GROUP_MEM join_off holds a far de-group redirect, never a resume point
+    ldr w15, [x6, #16]            // join_off
+    cbz w15, 1f
+    sub w15, w15, #1
+    ldr x7, [x28, #CPU_JIT_BASE]
+    add x30, x7, x15, lsl #2
+    b 2f
+1:  mov x30, #0
+2:  mov x0, x6
+    b _hv_helper_entry
+
+// hv_ret_miss_thunk: HV_COLD_SMALL shared slow path for RAS misses.
+// x6 = HvColdSite * (+0: slide_mark(cur_pc), +8: flags), x30 = guest return VA.
+_hv_ret_miss_thunk:
+    ldr w15, [x28, #CPU_EXIT_REQ]
+    cbnz w15, Lret_exit
+    str x6, [x28, #CPU_REFILL_RET]
+    ldr w15, [x6, #8]
+    and x7, x15, #1
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_SALT]
+    and x15, x15, #15
+    add x15, x28, x15, lsl #3
+    ldr x15, [x15, #CPU_IJC_TAB]
+    eor x7, x30, x7               // tag
+    eor x6, x7, x7, lsr #16
+    eor x6, x6, x7, lsr #46
+    ubfx x6, x6, #2, #(IJC_BITS - 1)
+    add x6, x15, x6, lsl #5
+    ldr x15, [x6]
+    eor x15, x15, x7
+    cbnz x15, 1f
+    ldr x6, [x6, #8]
+    mov x15, x7
+    br x6
+1:  ldr x15, [x6, #16]
+    eor x15, x15, x7
+    cbnz x15, 2f
+    ldr x6, [x6, #24]
+    mov x15, x7
+    br x6
+2:  ldr x6, [x28, #CPU_REFILL_RET]
+    str x30, [x28, #240]
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x30
+    ldr w2, [x6, #8]
+    bl _hv_ijc_resolve
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    cbz x6, 3f
+    br x6
+3:  ldr x6, [x28, #CPU_REFILL_RET]
+Lret_exit:
+    stp x0, x1, [x28]
+    str x30, [x28, #CPU_PC]
+    ldr x0, [x6, #0]
+    tbz x0, #0, 4f
+    sub x0, x0, #1
+    ldr x1, [x28, #CPU_VDELTA]
+    add x0, x0, x1
+4:  str x0, [x28, #CPU_MISS_SITE]
+    ldr x1, [x28, #CPU_EXIT]
+    br x1
+
+// hv_ijc_miss_thunk: HV_COLD_SMALL shared miss/exit_req tail for put_ijc_jump.
+// x6 = HvColdSite * | is_exit_req (bit 0). When bit 0 = 0, x15 = tag; when 1, x15 = raw VA.
+_hv_ijc_miss_thunk:
+    tbnz x6, #0, Lijc_exit_req
+    ldr w7, [x6, #8]
+    and x7, x7, #1
+    add x7, x28, x7, lsl #3
+    ldr x7, [x7, #CPU_IJC_SALT]
+    eor x7, x15, x7               // recover VA from tag
+    str x6, [x28, #CPU_REFILL_RET]
+    str x7, [x28, #0x130]
+    str x30, [x28, #240]
+    stp x0, x1, [x28, #0]
+    stp x2, x3, [x28, #16]
+    stp x4, x5, [x28, #32]
+    stp x8, x9, [x28, #64]
+    stp x10, x11, [x28, #80]
+    stp x12, x13, [x28, #96]
+    str x14, [x28, #112]
+    stp x16, x17, [x28, #128]
+    mrs x15, nzcv
+    str x15, [x28, #CPU_NZCV]
+    mov x15, sp
+    str x15, [x28, #CPU_SP]
+    ldr x15, [x28, #CPU_HOST_SP]
+    mov sp, x15
+    mov x0, x28
+    mov x1, x7
+    ldr w2, [x6, #8]
+    bl _hv_ijc_resolve
+    mov x6, x0
+    ldr x0, [x28, #CPU_SP]
+    mov sp, x0
+    ldr x0, [x28, #CPU_NZCV]
+    msr nzcv, x0
+    ldp x0, x1, [x28, #0]
+    ldp x2, x3, [x28, #16]
+    ldp x4, x5, [x28, #32]
+    ldp x8, x9, [x28, #64]
+    ldp x10, x11, [x28, #80]
+    ldp x12, x13, [x28, #96]
+    ldr x14, [x28, #112]
+    ldp x16, x17, [x28, #128]
+    ldr x30, [x28, #240]
+    cbz x6, 1f
+    br x6
+1:  ldr x15, [x28, #0x130]
+    ldr x6, [x28, #CPU_REFILL_RET]
+    b Lijc_common_exit
+Lijc_exit_req:
+    bic x6, x6, #1
+Lijc_common_exit:
+    stp x0, x1, [x28]
+    str x15, [x28, #CPU_PC]
+    ldr x0, [x6, #0]
+    tbz x0, #0, 2f
+    sub x0, x0, #1
+    ldr x1, [x28, #CPU_VDELTA]
+    add x0, x0, x1
+2:  str x0, [x28, #CPU_MISS_SITE]
     ldr x1, [x28, #CPU_EXIT]
     br x1
 

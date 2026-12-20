@@ -68,8 +68,152 @@ static void hv_switch_pc_note(HvMachine *m, uint64_t pc) {
 #define CLIDR        0x0a200023ull         /* L1 split, L2 unified */
 #define CNTFRQ       24000000ull
 
+/* HV_VCLOCK: piecewise-linear monotonic virtual clock (24.8 fixed-point rate, 256 = 1.0x). */
+HvVclock hv_vclock __attribute__((aligned(64)));
+static pthread_mutex_t vclock_mu = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t vclock_last_tick_h;
+static uint64_t vclock_last_wfi_ticks;
+static int vclock_busy_streak;
+
+static int vclock_clamp_pct(int pct) {
+    if (pct < 25) return 25;
+    if (pct > 99) return 99;
+    return pct;
+}
+
+static void vclock_write_locked(uint64_t h, uint64_t g, uint64_t rate) {
+    uint64_t s = __atomic_load_n(&hv_vclock.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.seq, s + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&hv_vclock.h0, h, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.g0, g, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.rate, rate, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.seq, s + 2, __ATOMIC_RELEASE);
+}
+
+static void vclock_init_locked(uint64_t h) {
+    int v = hv_knob[HV_K_VCLOCK];
+    uint64_t rate = 256;
+    if (v < 0) rate = (uint64_t)(vclock_clamp_pct(-v) * 256 / 100);
+    vclock_write_locked(h, h, rate);
+    __atomic_store_n(&vclock_last_tick_h, h, __ATOMIC_RELAXED);
+    vclock_last_wfi_ticks = 0;
+    vclock_busy_streak = 0;
+}
+
+void hv_vclock_init(void) {
+    pthread_mutex_lock(&vclock_mu);
+    vclock_init_locked(mach_absolute_time());
+    pthread_mutex_unlock(&vclock_mu);
+}
+
+static void vclock_ensure_init(void) {
+    pthread_mutex_lock(&vclock_mu);
+    if (!__atomic_load_n(&hv_vclock.h0, __ATOMIC_RELAXED)) vclock_init_locked(mach_absolute_time());
+    pthread_mutex_unlock(&vclock_mu);
+}
+
+static uint64_t vclock_read_raw(void) {
+    for (;;) {
+        uint64_t s1 = __atomic_load_n(&hv_vclock.seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1) continue;
+        uint64_t h0 = __atomic_load_n(&hv_vclock.h0, __ATOMIC_RELAXED);
+        uint64_t g0 = __atomic_load_n(&hv_vclock.g0, __ATOMIC_RELAXED);
+        uint64_t rate = __atomic_load_n(&hv_vclock.rate, __ATOMIC_RELAXED);
+        uint64_t h = mach_absolute_time();
+        uint64_t dh = h > h0 ? h - h0 : 0;
+        uint64_t g = g0 + (uint64_t)(((unsigned __int128)dh * rate) >> 8);
+        /* Address/data dependency orders the cntvct_el0 read before reading seq2. */
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const uint64_t *seqp = (const uint64_t *)((uintptr_t)&hv_vclock.seq + (h ^ h));
+        uint64_t s2 = __atomic_load_n(seqp, __ATOMIC_RELAXED);
+        if (s1 != s2) continue;
+        return g;
+    }
+}
+
+void hv_vclock_tick(HvMachine *m) {
+    int v = hv_knob[HV_K_VCLOCK];
+    if (!v) return;
+    uint64_t h = mach_absolute_time();
+    uint64_t prev = __atomic_load_n(&vclock_last_tick_h, __ATOMIC_RELAXED);
+    if (prev && h >= prev && h - prev < 6000000ull) return; /* 250 ms at 24 MHz */
+    pthread_mutex_lock(&vclock_mu);
+    if (!__atomic_load_n(&hv_vclock.h0, __ATOMIC_RELAXED)) {
+        vclock_init_locked(mach_absolute_time());
+        pthread_mutex_unlock(&vclock_mu);
+        return;
+    }
+    if (h < vclock_last_tick_h || h - vclock_last_tick_h < 6000000ull) {
+        pthread_mutex_unlock(&vclock_mu);
+        return;
+    }
+    uint64_t delta_h = h - vclock_last_tick_h;
+    uint64_t wfi_now = __atomic_load_n(&m->vclock_wfi_ticks, __ATOMIC_RELAXED);
+    uint64_t delta_wfi = wfi_now >= vclock_last_wfi_ticks ? wfi_now - vclock_last_wfi_ticks : 0;
+    int online = 0;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i] && !__atomic_load_n(&m->cpus[i]->off, __ATOMIC_RELAXED) &&
+            !__atomic_load_n(&m->cpus[i]->halted, __ATOMIC_RELAXED))
+            online++;
+    if (!online) online = 1;
+    uint64_t idle_pct = (uint64_t)(((unsigned __int128)delta_wfi * 100) / ((unsigned __int128)delta_h * (uint64_t)online));
+    /* Open odd seqlock BEFORE sampling h_now so no reader observes a faster rate past h_now. */
+    uint64_t s = __atomic_load_n(&hv_vclock.seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.seq, s + 1, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t h_now = mach_absolute_time();
+    uint64_t old_h0 = __atomic_load_n(&hv_vclock.h0, __ATOMIC_RELAXED);
+    uint64_t old_g0 = __atomic_load_n(&hv_vclock.g0, __ATOMIC_RELAXED);
+    uint64_t old_rate = __atomic_load_n(&hv_vclock.rate, __ATOMIC_RELAXED);
+    uint64_t cur_dh = h_now > old_h0 ? h_now - old_h0 : 0;
+    uint64_t cur_g = old_g0 + (uint64_t)(((unsigned __int128)cur_dh * old_rate) >> 8);
+    uint64_t lag = h_now > cur_g ? h_now - cur_g : 0;
+    uint64_t new_rate = 256;
+    if (v < 0) {
+        new_rate = (uint64_t)(vclock_clamp_pct(-v) * 256 / 100);
+    } else {
+        int floor_pct = v == 1 ? 50 : vclock_clamp_pct(v);
+        uint64_t floor_rate = (uint64_t)(floor_pct * 256 / 100);
+        if (idle_pct < 10) {
+            if (vclock_busy_streak < 2) vclock_busy_streak++;
+        } else {
+            vclock_busy_streak = 0;
+        }
+        if (vclock_busy_streak >= 2 && lag < 60ull * 24000000ull)
+            new_rate = floor_rate;
+        else if (idle_pct >= 25 && lag > 600000ull) /* catch up at ~1.10x until within 25 ms */
+            new_rate = 282;
+        else
+            new_rate = 256;
+    }
+    __atomic_store_n(&hv_vclock.h0, h_now, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.g0, cur_g, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.rate, new_rate, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_vclock.seq, s + 2, __ATOMIC_RELEASE);
+    __atomic_store_n(&vclock_last_tick_h, h_now, __ATOMIC_RELAXED);
+    vclock_last_wfi_ticks = wfi_now;
+    pthread_mutex_unlock(&vclock_mu);
+}
+
+uint64_t hv_vclock_to_host(uint64_t guest_target, uint64_t guest_now) {
+    if (!hv_knob[HV_K_VCLOCK]) return guest_target;
+    if (guest_target <= guest_now) return mach_absolute_time();
+    uint64_t r = __atomic_load_n(&hv_vclock.rate, __ATOMIC_RELAXED);
+    if (!r) r = 256;
+    uint64_t dg = guest_target - guest_now;
+    unsigned __int128 dh = (((unsigned __int128)dg << 8) + r - 1) / r;
+    if (r != 256 && dh > 240000ull) dh = 240000ull; /* wake within 10 ms while scaled */
+    if (dh > (unsigned __int128)UINT64_MAX) dh = UINT64_MAX;
+    uint64_t now_h = mach_absolute_time();
+    uint64_t d = (uint64_t)dh;
+    return d > UINT64_MAX - now_h ? UINT64_MAX : now_h + d;
+}
+
 static uint64_t counter(void) {
-    return mach_absolute_time(); /* 24 MHz on Apple silicon */
+    if (!hv_knob[HV_K_VCLOCK]) return mach_absolute_time(); /* 24 MHz on Apple silicon */
+    if (!__atomic_load_n(&hv_vclock.h0, __ATOMIC_ACQUIRE)) vclock_ensure_init();
+    return vclock_read_raw();
 }
 
 uint64_t hv_counter(void) {

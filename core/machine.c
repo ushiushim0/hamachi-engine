@@ -9,6 +9,7 @@
 #include "dispatch.h"
 #include "mmu.h"
 #include "sysreg.h"
+#include "translate.h"
 
 extern void hv_exit(void);
 extern void hv_helper_entry(void);
@@ -16,11 +17,17 @@ extern void hv_helper_thunk(void);
 extern void hv_chain_thunk(void);
 extern void hv_ijc_thunk(void);
 extern void hv_xjump_thunk(void);
+extern void hv_cold_helper_thunk(void);
+extern void hv_chain_idx_thunk(void);
+extern void hv_ret_miss_thunk(void);
+extern void hv_ijc_miss_thunk(void);
 
 static int init_rest(HvMachine *m);
 
+int hv_far_adrp;
+int hv_cold_small;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -53,6 +60,10 @@ int hv_knob_set(HvMachine *m, const char *name, int value) {
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             hv_knob[i] = value;
+            if (i == HV_K_VCLOCK) {
+                __atomic_store_n(&m->vclock_wfi_ticks, 0, __ATOMIC_RELAXED);
+                hv_vclock_init();
+            }
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
             return 1;
@@ -74,6 +85,16 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
     memset(m, 0, sizeof *m);
     if (hv_jit_region_attach(&m->jit, rx, rw, jit_bytes) != 0) return -1;
     return init_rest(m);
+}
+
+int hv_cold_small_alloc(HvMachine *m) {
+    if (!m->slot_target) m->slot_target = calloc(m->max_slots, sizeof *m->slot_target);
+    if (!m->cold_sites) m->cold_sites = calloc(m->max_cold_sites, sizeof(HvColdSite));
+    if (!m->grp_patches) m->grp_patches = calloc(HV_MAX_GRP_PATCHES, sizeof *m->grp_patches);
+    if (!m->slot_target || !m->cold_sites || !m->grp_patches) return -1;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) m->cpus[i]->slot_target_ptr = (uint64_t)(uintptr_t)m->slot_target;
+    return 0;
 }
 
 static int init_rest(HvMachine *m) {
@@ -99,12 +120,17 @@ static int init_rest(HvMachine *m) {
        costs ~13% of the code (Mac 2026-11-09: 296-300 against 259-261 bytes a block), and the phone's code cache
        fills every 40-60 s: worth a phone A/B (HV_RECHECK 0 vs 1 over a login), not a Mac one (~7K such accesses/s). */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
+    hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0;
+    hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
+    if (hv_knob[HV_K_VCLOCK]) hv_vclock_init();
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
     m->max_slots = m->max_blocks * 2;
+    m->max_cold_sites = m->max_blocks * 2;
+    if (hv_cold_small && hv_cold_small_alloc(m) != 0) return -1;
     m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
     if (!m->blocks) return -1;
     m->stop_pc = ~0ull;
@@ -367,6 +393,9 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_xa);
     free(m->slot_xpa);
     free(m->xnext);
+    free(m->slot_target);
+    free(m->cold_sites);
+    free(m->grp_patches);
 }
 
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
@@ -459,6 +488,10 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
             hv_jit_write(&m->jit, site, &insn, 4);
             hv_jit_finish(&m->jit, site, 1);
         }
+        /* HV_FAR_ADRP: unchaining runs without STW, so a CPU could still be between adrp and add.
+           Mark slot_xa with an unaligned sentinel so chain() never re-chains and overwrites far[0..1]
+           until the owning segment is emptied under STW. */
+        if (hv_far_adrp) __atomic_store_n(&m->slot_xa[idx], 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&m->tr_mu);
     /* The indirect-branch cache may lead into the stale blocks: drop those entries (or, without HV_IJC_PAGES, the
@@ -637,6 +670,13 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->chain_thunk = (uint64_t)hv_chain_thunk;
     cpu->ijc_thunk = (uint64_t)hv_ijc_thunk;
     cpu->xjump_thunk = (uint64_t)hv_xjump_thunk;
+    cpu->slots_ptr = (uint64_t)(uintptr_t)m->slots;
+    cpu->slot_target_ptr = (uint64_t)(uintptr_t)m->slot_target;
+    cpu->cold_helper_thunk = (uint64_t)(uintptr_t)hv_cold_helper_thunk;
+    cpu->chain_idx_thunk = (uint64_t)(uintptr_t)hv_chain_idx_thunk;
+    cpu->ret_miss_thunk = (uint64_t)(uintptr_t)hv_ret_miss_thunk;
+    cpu->ijc_miss_thunk = (uint64_t)(uintptr_t)hv_ijc_miss_thunk;
+    cpu->jit_base = (uint64_t)(uintptr_t)m->jit.base;
     cpu->el = 1;
     cpu->spsel = 1;
     cpu->daif = HV_PSTATE_DAIF;

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "mmu.h"
+#include "translate.h"
 
 DECLARE_PROGRAM(single);
 DECLARE_PROGRAM(stolen_mem);
@@ -213,7 +214,83 @@ int main(void) {
     hv_machine_add_mmio(&m, 0x20000000, 0x1000, NULL, dev_read, dev_write, "test device");
     m.slow_mem = 0;
     failed += test_mmio(&m);
-    printf("%zu programs x 4 modes + mmio, %d failures, %llu chained exits\n", count, failed,
+    /* HV_COLD_SMALL: re-run fast, MMU on, and EL0 (incl. pageend recheck, groups refill/fallback) in split and flat modes. */
+    for (int flat = 0; flat < 2; flat++) {
+        hv_knob[HV_K_COLD_SMALL] = 1;
+        hv_knob[HV_K_TEST2] = flat;
+        for (int mode = 1; mode < 4; mode++) {
+            m.slow_mem = 0;
+            hv_flush_blocks(&m);
+            for (size_t i = 0; i < count; i++) {
+                const TestProgram *p = &programs[i];
+                static HvCpu init, native, jit;
+                memset(&init, 0, sizeof init);
+                seed_cpu(&init, i + 11, (uint64_t)(uintptr_t)stack + STACK_SIZE / 2);
+                init.x[0] = (uint64_t)(uintptr_t)data;
+                data_seed = i + 3;
+                run_native(p, &init, &native, reset_data);
+                memcpy(native_data, data, DATA_SIZE);
+                reset_data();
+                int bad = run_jit(&m, p, &init, &jit, mode == 2 ? mmu_on : mode == 3 ? mmu_on_el0 : NULL);
+                if (!bad) bad = compare_cpus(p->name, &native, &jit);
+                for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
+                    if (memcmp(native_data + off, data + off, 8) != 0) bad = 1;
+                if (bad) printf("%-11s cs(flat=%d) %-18s: FAIL\n", p->name, flat, mode_names[mode]);
+                failed += bad != 0;
+            }
+        }
+        /* Re-run groups 12 times without flushing: must de-group on hit 8 and stop hitting HV_OP_GROUP_MEM on runs 9..12. */
+        {
+            const TestProgram groups_prog = TEST_PROGRAM(groups);
+            int saved_si = m.stats_interval;
+            m.stats_interval = 1;
+            for (int mode = 1; mode <= 2; mode++) {
+                m.slow_mem = 0;
+                hv_flush_blocks(&m);
+                uint64_t dg0 = m.stats.group_degrouped;
+                uint64_t gm_before_tail = 0, gm_after_tail = 0;
+                uint64_t why0[8];
+                memcpy(why0, m.stats.group_why, sizeof why0);
+                static HvCpu init, native, jit;
+                memset(&init, 0, sizeof init);
+                seed_cpu(&init, 77 + mode, (uint64_t)(uintptr_t)stack + STACK_SIZE / 2);
+                init.x[0] = (uint64_t)(uintptr_t)data;
+                data_seed = 42 + mode;
+                run_native(&groups_prog, &init, &native, reset_data);
+                memcpy(native_data, data, DATA_SIZE);
+                for (int iter = 0; iter < 12; iter++) {
+                    reset_data();
+                    int bad = run_jit(&m, &groups_prog, &init, &jit, mode == 2 ? mmu_on : NULL);
+                    if (!bad) bad = compare_cpus("groups_degroup", &native, &jit);
+                    for (size_t off = 0; off < DATA_SIZE && !bad; off += 8)
+                        if (memcmp(native_data + off, data + off, 8) != 0) bad = 1;
+                    if (bad) {
+                        printf("groups_degroup flat=%d mode=%d iter=%d: FAIL\n", flat, mode, iter);
+                        failed++;
+                        break;
+                    }
+                    if (iter == 7) gm_before_tail = m.stats.helper[HV_OP_GROUP_MEM];
+                    if (iter == 11) gm_after_tail = m.stats.helper[HV_OP_GROUP_MEM];
+                }
+                uint64_t dg = m.stats.group_degrouped - dg0;
+                printf("cold_small flat=%d mode=%d groups_degroup: degrouped=%llu gm(9..12)=%llu why=[",
+                       flat, mode, (unsigned long long)dg, (unsigned long long)(gm_after_tail - gm_before_tail));
+                for (int k = 0; k < 8; k++)
+                    printf("%s%llu", k ? " " : "", (unsigned long long)(m.stats.group_why[k] - why0[k]));
+                printf("]\n");
+                if (dg == 0 || gm_after_tail != gm_before_tail) {
+                    printf("groups_degroup flat=%d mode=%d: FAIL (expected dg>0 and gm_tail==0)\n", flat, mode);
+                    failed++;
+                }
+            }
+            m.stats_interval = saved_si;
+        }
+        printf("cold_small flat=%d: mmio %s\n", flat, test_mmio(&m) ? (failed++, "FAIL") : "ok");
+    }
+    hv_knob[HV_K_COLD_SMALL] = 0;
+    hv_knob[HV_K_TEST2] = 0;
+    hv_flush_blocks(&m);
+    printf("%zu programs x 4 modes + mmio + cold_small, %d failures, %llu chained exits\n", count, failed,
            (unsigned long long)m.stats.chained);
     return failed != 0;
 }

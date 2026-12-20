@@ -7,7 +7,7 @@ static uint64_t one(HvGic *g, int c, int ppi, uint64_t ctl, uint64_t cval, uint6
     int fired = enabled && now - offset >= cval;
     hv_gicv3_set_ppi(g, c, ppi, fired);
     /* Deadline in host counter units; nothing to wait for if off or already firing. */
-    return enabled && !fired ? cval + offset : 0;
+    return enabled && !fired ? hv_vclock_to_host(cval + offset, now) : 0;
 }
 
 uint64_t hv_timer_update(HvGic *g, HvCpu *cpu) {

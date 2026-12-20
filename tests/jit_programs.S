@@ -265,5 +265,41 @@ PROGRAM pac
 2:  mov x10, x30
 END pac
 
+// Exercises RAS misses (modified x30 before RET, hit on repeat), NZCV across RET miss,
+// and IJC way 0/1/miss at a single indirect BLR site.
+PROGRAM ras_miss
+    mov x9, x30
+    mov x10, #0
+    mov x11, #7
+    // Call 1f twice: redirect x30 inside 1f to 2f (miss then hit in _hv_ret_miss_thunk),
+    // leaving N=1 (NZCV non-zero) across RET.
+    mov x13, #2
+0:  bl 1f
+    b 3f
+1:  adr x30, 2f
+    add x10, x10, #1
+    subs x11, x11, #10      // 7 - 10 = -3 -> N=1 across RET miss/hit
+    ret
+2:  add x10, x10, #10
+    subs x13, x13, #1
+    b.ne 0b
+    // Alternate two distinct targets at ONE blr x12 site (exercises IJC way 0, way 1, miss).
+    mov x13, #4
+    adr x14, 4f
+    adr x15, 5f
+7:  tst x13, #1
+    csel x12, x14, x15, eq
+    blr x12
+    subs x13, x13, #1
+    b.ne 7b
+    b 6f
+4:  add x10, x10, x11
+    ret
+5:  eor x10, x10, #0xff
+    ret
+3:  mov x10, #999           // unreachable if RAS miss worked
+6:  mov x30, x9
+END ras_miss
+
     .p2align 14
 _jit_programs_finish:

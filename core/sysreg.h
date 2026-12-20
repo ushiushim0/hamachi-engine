@@ -11,6 +11,21 @@ int hv_sysreg_mrs(HvCpu *cpu, uint32_t insn, uint64_t pc);
 int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc);
 int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc);
 
+struct HvMachine;
+
+/* HV_VCLOCK: piecewise-linear monotonic virtual clock anchored at (h0, g0) with 24.8 fixed-point rate
+   (256 = 1.0x real time). Guarded by an even/odd seqlock `seq` so JIT reads stay lock-free. */
+typedef struct HvVclock {
+    uint64_t seq;
+    uint64_t h0;
+    uint64_t g0;
+    uint64_t rate;
+} HvVclock;
+extern HvVclock hv_vclock;
+void hv_vclock_init(void);
+void hv_vclock_tick(struct HvMachine *m);
+uint64_t hv_vclock_to_host(uint64_t guest_target, uint64_t guest_now);
+
 /* The guest's counter (CNTPCT): host mach_absolute_time, which runs at 24 MHz. */
 uint64_t hv_counter(void);
 

@@ -63,6 +63,11 @@ void hv_keep_layout(HvMachine *m) {
     m->kseg_slots = (m->max_slots - (uint32_t)nseg * m->seg_slots) / (uint32_t)nk;
     m->kseg_filled = 0;
     memset(m->kseg_nslots, 0, sizeof m->kseg_nslots);
+    uint32_t kcs = keep ? (uint32_t)((uint64_t)m->max_cold_sites * (uint64_t)pct / 100) : 0;
+    m->seg_csites = (m->max_cold_sites - kcs) / (uint32_t)nseg;
+    m->kseg_csites = (m->max_cold_sites - (uint32_t)nseg * m->seg_csites) / (uint32_t)nk;
+    memset(m->seg_ncsites, 0, sizeof m->seg_ncsites);
+    memset(m->kseg_ncsites, 0, sizeof m->kseg_ncsites);
 }
 
 /* Empty the next segment, to fill it now. Every other CPU is parked. The blocks there go, and every way into them
@@ -142,8 +147,8 @@ static void empty_segment(HvMachine *m, int keep, uint32_t s) {
             ram->xhead[pg] = i + 1;
             m->nxchained++;
         }
-    if (keep) m->kseg_nslots[s] = 0;
-    else m->seg_nslots[s] = 0;
+    if (keep) m->kseg_nslots[s] = 0, m->kseg_ncsites[s] = 0;
+    else m->seg_nslots[s] = 0, m->seg_ncsites[s] = 0;
     /* The blocks that stay, packed, and the hash made again from them.
        Keep segment pages resident (no STW fallocate punch-hole / MADV_DONTNEED) so reuse avoids TLB shootdowns and minor faults. */
     int n = 0;
@@ -162,6 +167,34 @@ static void empty_segment(HvMachine *m, int keep, uint32_t s) {
         b->next = m->hash[h];
         m->hash[h] = b;
     }
+    /* HV_COLD_SMALL: prune cross-segment de-group redirects touching this segment. */
+    if (m->grp_patches && m->ngrp_patches) {
+        uint32_t cs_lo = keep ? m->nseg * m->seg_csites + s * m->kseg_csites : s * m->seg_csites;
+        uint32_t cs_hi = cs_lo + (keep ? m->kseg_csites : m->seg_csites);
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < m->ngrp_patches; i++) {
+            struct HvGrpPatch p = m->grp_patches[i];
+            if (p.cs_idx >= cs_lo && p.cs_idx < cs_hi) continue; /* old_B and its HvColdSite were emptied */
+            uint32_t *tgt = hv_jit_at(m, p.target_off);
+            if (tgt && IN_SEG(tgt)) {
+                if (p.b_off) {
+                    uint32_t *bs = hv_jit_at(m, p.b_off);
+                    if (bs) {
+                        hv_jit_write(&m->jit, bs, &p.orig_insn, 4);
+                        hv_jit_finish(&m->jit, bs, 1);
+                    }
+                }
+                if (m->cold_sites && p.cs_idx < m->max_cold_sites) {
+                    HvColdSite *cs = &m->cold_sites[p.cs_idx];
+                    cs->join_off = 0;
+                    cs->meta &= ~((0x7fu << 9) | (1u << 29));
+                }
+                continue;
+            }
+            m->grp_patches[np++] = p;
+        }
+        m->ngrp_patches = np;
+    }
 #undef IN_SEG
 }
 
@@ -175,6 +208,7 @@ void hv_flush_segment(HvMachine *m) {
     m->seg_used = 0;
     if (!(m->seg_filled >> s & 1)) { /* nothing there yet */
         m->seg_nslots[s] = 0;
+        m->seg_ncsites[s] = 0;
         return;
     }
     empty_segment(m, 0, s);
@@ -194,6 +228,7 @@ void hv_flush_keep_segment(HvMachine *m) {
     if (s == 0) memset(seen_sr, 0, sizeof seen_sr); /* once round: what is hot is seen again */
     if (!(m->kseg_filled >> s & 1)) {
         m->kseg_nslots[s] = 0;
+        m->kseg_ncsites[s] = 0;
         return;
     }
     empty_segment(m, 1, s);
@@ -208,6 +243,12 @@ void hv_flush_blocks(HvMachine *m) {
                 m->cpus[i]->nkernel_fills = HV_KERNEL_FILLS + 1; /* the logs hold slots of the old layout: clear it all */
                 hv_tlb_flush(m->cpus[i]);
             }
+    }
+    hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0; /* safe to switch only under STW */
+    hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
+    if (hv_cold_small && hv_cold_small_alloc(m) != 0) {
+        hv_cold_small = 0;
+        hv_far_adrp = hv_knob[HV_K_FAR_ADRP] != 0;
     }
     m->stats.block_flushes++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
@@ -224,6 +265,7 @@ void hv_flush_blocks(HvMachine *m) {
     m->nblocks = 0;
     m->nslots = 0;
     m->nxchained = 0;
+    m->ngrp_patches = 0;
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead);
     for (int i = 0; i < m->nram; i++) /* HV_SHARE: pages pick their canonical VA afresh */
         if (m->ram[i].cva) memset(m->ram[i].cva, 0, m->ram[i].npages * sizeof *m->ram[i].cva);
@@ -251,6 +293,8 @@ void hv_flush_blocks(HvMachine *m) {
         discard_slice(m->slot_xa, sizeof *m->slot_xa, 0, m->max_slots, pg);
         discard_slice(m->slot_xpa, sizeof *m->slot_xpa, 0, m->max_slots, pg);
         discard_slice(m->xnext, sizeof *m->xnext, 0, m->max_slots, pg);
+        if (m->slot_target) discard_slice(m->slot_target, sizeof *m->slot_target, 0, m->max_slots, pg);
+        if (m->cold_sites) discard_slice(m->cold_sites, sizeof(HvColdSite), 0, m->max_cold_sites, pg);
     }
 }
 
@@ -436,6 +480,8 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     if (nb.keep) m->stats.kept++;
     if (m->stats_interval) {
         m->stats.translated_words += m->seg_used + m->keep_used - used0;
+        m->stats.words_hot += hv_translate_last_hot_words();
+        m->stats.words_cold += hv_translate_last_cold_words();
         /* Was this code translated before, since the last full flush? Hashed, so approximate: 2^26 bits each (a
            fill of 4M blocks reads ~6% too high; 2^24 bits, never emptied, read 50-60% too high after a few flushes). */
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 38);
@@ -590,6 +636,246 @@ static int tlbi_may_hit(HvCpu *cpu, uint32_t insn, uint64_t pc) {
     return 1; /* VMALLE1 and the rest */
 }
 
+static int same_jit_segment(const HvMachine *m, const uint32_t *a, const uint32_t *b) {
+    if (!a || !b || a < m->jit.base || b < m->jit.base) return 0;
+    size_t oa = (size_t)(a - m->jit.base), ob = (size_t)(b - m->jit.base);
+    if (oa >= m->jit.capacity || ob >= m->jit.capacity) return 0;
+    int ka = m->keep_end > m->keep_base && oa >= m->keep_base && oa < m->keep_end;
+    int kb = m->keep_end > m->keep_base && ob >= m->keep_base && ob < m->keep_end;
+    if (ka != kb) return 0;
+    if (ka) return m->kseg_words ? (oa - m->keep_base) / m->kseg_words == (ob - m->keep_base) / m->kseg_words : 0;
+    return m->seg_words ? oa / m->seg_words == ob / m->seg_words : 0;
+}
+
+static uint32_t *find_group_tramp_branch(HvMachine *m, uint32_t retry_off) {
+    const uint32_t *rp = hv_jit_at(m, retry_off);
+    if (!rp) return NULL;
+    const uint32_t *jend = m->jit.base + m->jit.capacity;
+    for (int i = 0; i < 16 && rp + i < jend; i++) {
+        uint32_t w = rp[i];
+        if ((w & 0xff000000u) != 0xb5000000u) continue; /* CBNZ X */
+        int32_t off = (int32_t)(((w >> 5) & 0x7ffffu) << 13) >> 13;
+        const uint32_t *stub = rp + i + off;
+        if (stub < m->jit.base || stub >= jend) return NULL;
+        for (int j = 0; j < 8 && stub + j < jend; j++) {
+            if ((stub[j] & 0xfc000000u) == 0x14000000u) return (uint32_t *)(stub + j);
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+static void classify_group_miss(HvCpu *cpu, const HvColdSite *site, uint64_t actual_pc) {
+    HvMachine *m = cpu->m;
+    (void)actual_pc;
+    HvMemOp op;
+    if (hv_mem_decode(site->info.insn, &op) != 0) {
+        m->stats.group_why[7]++;
+        return;
+    }
+    uint32_t meta = site->meta;
+    uint32_t delta = (meta >> 16) & 0x1fffu;
+    uint32_t rflags = (site->info.op >> 8) & 0x7ffu;
+    int g_store = (int)(rflags & 1u);
+    int g_table = (int)((rflags >> 1) & 3u);
+    int g_el = g_table ? 1 : 0;
+    uint32_t span_eff = site->info.op >> 19;
+    uint64_t base = op.rn == 31 ? cpu->sp : cpu->x[op.rn];
+    uint64_t first_va = base + (op.mode == HV_ADDR_POST ? 0 : op.imm);
+    uint64_t ch = first_va - delta;
+    uint64_t fbytes = op.bytes ? op.bytes : 1;
+    if ((first_va & 0x3fffu) + fbytes > 16384u) {
+        m->stats.group_why[0]++; /* first_cross */
+        return;
+    }
+    uint32_t ch_off = (uint32_t)(ch & 0x3fffu);
+    if (site->recheck_off) {
+        uint32_t exact_len = (HV_TLB_ADJ + 1) - ((meta >> 3) & 31u);
+        if (ch_off + exact_len > 16384u) {
+            m->stats.group_why[1]++; /* two_pages */
+            return;
+        }
+    } else {
+        if (span_eff > 16u && ch_off + span_eff > 16384u) {
+            m->stats.group_why[1]++; /* two_pages */
+            return;
+        }
+        if (span_eff == 16u && ch_off + 16u > 16384u) {
+            m->stats.group_why[2]++; /* last15 */
+            return;
+        }
+    }
+    HvWalk w;
+    hv_mmu_walk(cpu, ch, g_store ? HV_ACC_WRITE : HV_ACC_READ, g_el, &w);
+    if (w.fsc) {
+        if (g_store && !op.store && (w.fsc & 0x3cu) == 0x0cu) {
+            HvWalk wr;
+            hv_mmu_walk(cpu, first_va, HV_ACC_READ, g_el, &wr);
+            if (!wr.fsc) {
+                m->stats.group_why[3]++; /* ro_mixed */
+                return;
+            }
+        }
+        m->stats.group_why[4]++; /* fault */
+        return;
+    }
+    HvRam *ram = hv_ram_lookup(m, w.pa);
+    if (!ram) {
+        m->stats.group_why[6]++; /* mmio_watch */
+        return;
+    }
+    uint64_t pg = (w.pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    if (g_store && ram->readonly) {
+        m->stats.group_why[!op.store ? 3 : 4]++;
+        return;
+    }
+    if (g_store && ram->code_pages && __atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
+        m->stats.group_why[5]++; /* code_page */
+        return;
+    }
+    if (w.block_size < (1ull << HV_TLB_PAGE_BITS)) {
+        m->stats.group_why[7]++; /* small_other (4 KB page) */
+        return;
+    }
+    HvTlbEntry *te = hv_tlb_ent(cpu, (ch >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), g_table);
+    uint64_t tag = g_store ? te->write_tag : te->read_tag;
+    if (tag == HV_TLB_INVALID) {
+        m->stats.group_why[6]++; /* mmio_watch */
+        return;
+    }
+    m->stats.group_why[7]++; /* small_other */
+}
+
+static void degroup_group_site(HvCpu *cpu, HvColdSite *site, uint64_t actual_pc) {
+    HvMachine *m = cpu->m;
+    if (!hv_cold_small || m->trace || !site->retry_off || !m->cold_sites) return;
+    uint32_t cs_idx = (uint32_t)(site - m->cold_sites);
+    if (cs_idx >= m->max_cold_sites) return;
+    uint32_t jit_gen0 = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+    if (m->flush_pending) goto abort_claim;
+
+    /* Side-effect-free walk: never call hv_mmu_fetch() here, as it raises guest aborts on fault/misalign. */
+    if (actual_pc & 3) goto abort_claim;
+    HvWalk w;
+    hv_mmu_walk(cpu, actual_pc, HV_ACC_EXEC, cpu->el, &w);
+    if (w.fsc) goto abort_claim;
+    const uint32_t *code = hv_phys_ptr(m, w.pa, 4);
+    if (!code) goto abort_claim;
+    HvRam *ram = hv_ram_lookup(m, w.pa);
+    if (!ram) goto abort_claim;
+    uint64_t chunk = w.block_size < (1ull << HV_TLB_PAGE_BITS) ? w.block_size : 1ull << HV_TLB_PAGE_BITS;
+    uint64_t left = chunk - (actual_pc & (chunk - 1));
+    uint64_t ram_left = ram->size - (w.pa - ram->pa);
+    if (left > ram_left) left = ram_left;
+    uint64_t pa = w.pa;
+    uint32_t avail = (uint32_t)(left / 4);
+    if (!avail) goto abort_claim;
+    uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+    uint32_t flags = block_flags(cpu);
+    int old_shared = (site->info.pc & 1) != 0;
+    int new_shared = old_shared ? hv_share_ok(ram, actual_pc, pa, flags) : 0;
+    if (old_shared && !new_shared) goto abort_claim;
+    uint64_t kva = new_shared ? hv_share_va(ram, pg, actual_pc, pa, flags) : actual_pc;
+    uint32_t h = hash_of(kva, pa, flags);
+    uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
+    /* Ensure the page is still write-protected as code; otherwise a concurrent hv_invalidate_code() already cleared it. */
+    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) goto abort_claim;
+
+    int mask_code = hv_knob[HV_K_CODEMASK];
+    uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_SEQ_CST) : 0;
+    uint32_t ws0 = mask_code ? __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) : 0;
+
+    const uint32_t *rp = hv_jit_at(m, site->retry_off);
+    int keep = (m->keep_end > m->keep_base && rp >= m->jit.base + m->keep_base && rp < m->jit.base + m->keep_end);
+    HvBlock nb = {
+        .va = kva, .pa = pa, .flags = flags, .gen = gen,
+        .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg,
+        .maker = cpu->index + 1, .jit_gen = jit_gen0,
+        .shared = (uint32_t)new_shared, .keep = (uint32_t)keep,
+    };
+    if (hv_translate_emit_nogroup(m, &nb, code, avail) != 0) goto abort_claim;
+    if (mask_code) {
+        __atomic_fetch_or(&ram->code_mask[pg], hv_code_bits(pa, 4ull * hv_translate_last_read(&nb)), __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ram->code_spared[pg], 0, __ATOMIC_RELAXED);
+        if (ws0 != we0 || __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) != ws0) goto abort_claim;
+    }
+    if (hv_translate_place(m, &nb) != 0) goto abort_claim;
+
+    pthread_mutex_lock(&m->tr_mu);
+    if (!hv_cold_small || (uint32_t)m->nblocks >= m->max_blocks || m->flush_pending ||
+        __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen ||
+        __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST) != jit_gen0) {
+        pthread_mutex_unlock(&m->tr_mu);
+        goto abort_claim;
+    }
+    HvBlock *bp = &m->blocks[m->nblocks];
+    *bp = nb;
+    m->nblocks++;
+    bp->seq = __atomic_add_fetch(&m->code_seq, 1, __ATOMIC_RELEASE);
+    bp->next = m->hash[h];
+    __atomic_store_n(&m->hash[h], bp, __ATOMIC_RELEASE);
+
+    uint32_t *b_site = find_group_tramp_branch(m, site->retry_off);
+    int patched = 0;
+    if (b_site) {
+        uint32_t orig = *b_site;
+        uint32_t br = orig;
+        if (hv_branch_retarget(&br, (int64_t)(bp->code - b_site))) {
+            int same = same_jit_segment(m, b_site, bp->code);
+            if (same || (m->grp_patches && m->ngrp_patches < HV_MAX_GRP_PATCHES)) {
+                if (!same) {
+                    m->grp_patches[m->ngrp_patches++] = (struct HvGrpPatch){
+                        .b_off = hv_jit_off(m, b_site),
+                        .orig_insn = orig,
+                        .cs_idx = cs_idx,
+                        .target_off = hv_jit_off(m, bp->code),
+                    };
+                }
+                hv_jit_write(&m->jit, b_site, &br, 4); /* single-word B; cross-CPU isb parity with chain_site() */
+                hv_jit_finish(&m->jit, b_site, 1);
+                patched = 1;
+            }
+        }
+    }
+    if (!patched) {
+        int same = same_jit_segment(m, rp, bp->code);
+        if (same || (m->grp_patches && m->ngrp_patches < HV_MAX_GRP_PATCHES)) {
+            if (!same) {
+                m->grp_patches[m->ngrp_patches++] = (struct HvGrpPatch){
+                    .b_off = 0,
+                    .orig_insn = 0,
+                    .cs_idx = cs_idx,
+                    .target_off = hv_jit_off(m, bp->code),
+                };
+            }
+            __atomic_store_n(&site->join_off, hv_jit_off(m, bp->code), __ATOMIC_RELEASE);
+            patched = 1;
+        }
+    }
+    m->stats.translations++;
+    if (m->stats_interval) {
+        m->stats.words_hot += hv_translate_last_hot_words();
+        m->stats.words_cold += hv_translate_last_cold_words();
+    }
+    if (patched) m->stats.group_degrouped++;
+    pthread_mutex_unlock(&m->tr_mu);
+
+    uint32_t j = (uint32_t)((actual_pc >> 2) ^ (actual_pc >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
+    cpu->pc_state->jc[j].va = actual_pc;
+    cpu->pc_state->jc[j].b = bp;
+    int kernel = (bp->flags & HV_BLOCK_EL1) != 0;
+    if (m->chain && actual_pc != m->stop_pc && actual_pc != m->stop_pc2 &&
+        (int)((actual_pc >> 55) & 1) == kernel &&
+        hv_ijc_fill_checked(cpu, bp, actual_pc) && m->stats_interval) {
+        m->stats.ijc_fills++;
+    }
+    return;
+
+abort_claim:
+    /* Clear both claim (bit 29) and count (bits 9..15) so persistent failures wait 8 misses before retrying. */
+    __atomic_fetch_and(&site->meta, ~((0x7fu << 9) | (1u << 29)), __ATOMIC_RELEASE);
+}
+
 static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in);
 
 uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
@@ -624,6 +910,46 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
             if (hv_mem_decode(info->insn, &op) == 0 && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
         }
         return hv_mem_emulate(cpu, info->insn, info->pc);
+    case HV_OP_GROUP_MEM: {
+        HvMachine *m = cpu->m;
+        HvColdSite *site = NULL;
+        if (hv_cold_small && m->cold_sites) {
+            uintptr_t p = (uintptr_t)info_in, base = (uintptr_t)m->cold_sites;
+            uintptr_t end = base + (size_t)m->max_cold_sites * sizeof(HvColdSite);
+            if (p >= base && p < end && ((p - base) % sizeof(HvColdSite)) == 0)
+                site = (HvColdSite *)p;
+        }
+        m->stat_slow_mem++;
+        if (m->stats_interval) {
+            HvMemOp op;
+            if (hv_mem_decode(info->insn, &op) == 0 && op.kind < 12) m->stats.slow_kind[op.kind]++;
+            if (site) classify_group_miss(cpu, site, info->pc);
+        }
+        uint32_t r = hv_mem_emulate(cpu, info->insn, info->pc);
+        if (r) return r;
+        if (site && hv_cold_small && !m->trace && site->retry_off) {
+            uint32_t old = __atomic_load_n(&site->meta, __ATOMIC_RELAXED);
+            for (;;) {
+                if (old & (1u << 29)) break;
+                uint32_t cnt = (old >> 9) & 0x7fu;
+                uint32_t ncnt = cnt < 8 ? cnt + 1 : 8;
+                uint32_t claim = ncnt >= 8 ? (1u << 29) : 0;
+                uint32_t desired = (old & ~(0x7fu << 9)) | (ncnt << 9) | claim;
+                if (__atomic_compare_exchange_n(&site->meta, &old, desired, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    if (claim) degroup_group_site(cpu, site, info->pc);
+                    break;
+                }
+            }
+        }
+        cpu->pc = info->pc + 4;
+        void *code = fast_resume(cpu);
+        if (code) {
+            cpu->helper_ret = (uint64_t)(uintptr_t)code;
+            return 0;
+        }
+        cpu->exit_reason = HV_EXIT_BRANCH;
+        return 1;
+    }
     case HV_OP_MRS:
         return hv_sysreg_mrs(cpu, info->insn, info->pc);
     case HV_OP_MSR:
@@ -753,7 +1079,12 @@ static int wait_for_interrupt(HvCpu *cpu) {
     unpark(cpu);
     hv_big_lock(m);
     m->stats.wfi++;
-    m->stats.wfi_ticks += mach_absolute_time() - t0;
+    uint64_t wfi_dt = mach_absolute_time() - t0;
+    m->stats.wfi_ticks += wfi_dt;
+    if (hv_knob[HV_K_VCLOCK]) {
+        __atomic_fetch_add(&m->vclock_wfi_ticks, wfi_dt, __ATOMIC_RELAXED);
+        if (cpu->index == 0) hv_vclock_tick(m);
+    }
     m->tick(m, cpu);
     return 0;
 }
@@ -938,8 +1269,19 @@ static void print_stats(HvCpu *cpu, int force) {
         }
         {
             double tw = RATE(words_inline) + RATE(words_ool) + RATE(words_pool) + 1e-9;
-            fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%\n", 100 * RATE(words_inline) / tw,
-                    100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw);
+            uint64_t dt_tr = s->translations - last.translations;
+            uint64_t dt_hot = s->words_hot - last.words_hot, dt_cold = s->words_cold - last.words_cold;
+            fprintf(stderr, "  code words: inline %.0f%% out of line %.0f%% literals %.0f%%; hot %.2fM (%.1f/blk, %.1f MB) cold %.2fM (%.1f/blk, %.1f MB)",
+                    100 * RATE(words_inline) / tw, 100 * RATE(words_ool) / tw, 100 * RATE(words_pool) / tw,
+                    (double)dt_hot / 1e6, dt_tr ? (double)dt_hot / (double)dt_tr : 0.0, (double)s->words_hot * 4.0 / (1024.0 * 1024.0),
+                    (double)dt_cold / 1e6, dt_tr ? (double)dt_cold / (double)dt_tr : 0.0, (double)s->words_cold * 4.0 / (1024.0 * 1024.0));
+            if (hv_cold_small || s->helper[HV_OP_GROUP_MEM] != last.helper[HV_OP_GROUP_MEM])
+                fprintf(stderr, "; group mem %.0f/s (first-cross %.0f two-pages %.0f last15 %.0f ro-mixed %.0f fault %.0f code-page %.0f mmio/watch %.0f small/other %.0f; degrouped %.0f/s total %llu)",
+                        RATE(helper[HV_OP_GROUP_MEM]),
+                        RATE(group_why[0]), RATE(group_why[1]), RATE(group_why[2]), RATE(group_why[3]),
+                        RATE(group_why[4]), RATE(group_why[5]), RATE(group_why[6]), RATE(group_why[7]),
+                        RATE(group_degrouped), (unsigned long long)s->group_degrouped);
+            fputc('\n', stderr);
         }
         fprintf(stderr, "  new code pages %.0f/s; waits: tlbi acks %.0f/s %.1f%%, device lock %.0f/s %.1f%%, translation lock %.0f/s %.1f%% (of one CPU)\n",
                 RATE(code_protects), RATE(syncs), RATE(sync_ticks) / 240000.0, RATE(dev_waits), RATE(dev_wait_ticks) / 240000.0,
@@ -1043,13 +1385,28 @@ static void print_stats(HvCpu *cpu, int force) {
    jump gets a block that just wrote its own page back to the dispatcher. */
 /* Point a chained slot's B at its block: straight there when in reach (128 MB), else at the far jump before the
    stub, which goes through the slot (set already). Returns the site. */
-static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b) {
+static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_far) {
+    if (used_far) *used_far = 0;
     uint32_t *site = hv_jit_at(m, m->slot_site[idx]), *stub = hv_jit_at(m, m->slot_stub[idx]);
     if (!site) return NULL;
     int64_t off = b->code - site;
     if (!(off >= -(1 << 25) && off < (1 << 25))) {
         if (!stub) return site;
-        off = (stub - HV_CHAIN_FAR_WORDS) - site;
+        if (hv_far_adrp) {
+            uint32_t *far = stub - HV_CHAIN_FAR_ADRP_WORDS;
+            int64_t foff = far - site;
+            uint32_t fw[3];
+            if (!(foff >= -(1 << 25) && foff < (1 << 25)) || !hv_encode_far_adrp(fw, far, b->code))
+                return site; /* leave site pointing at stub; hv_chain_thunk follows *slot */
+            hv_jit_write(&m->jit, far, &fw[0], 4);
+            hv_jit_write(&m->jit, far + 1, &fw[1], 4);
+            hv_jit_write(&m->jit, far + 2, &fw[2], 4);
+            hv_jit_finish(&m->jit, far, HV_CHAIN_FAR_ADRP_WORDS);
+            off = foff;
+            if (used_far) *used_far = 1;
+        } else {
+            off = (stub - HV_CHAIN_FAR_WORDS) - site;
+        }
         if (m->stats_interval) m->stats.chained_far++;
     }
     uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
@@ -1062,7 +1419,8 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     uint32_t idx = (uint32_t)(slot - m->slots);
     if (m->gen_checks && (b->jit_gen != m->jit_gen || (m->slot_site[idx] && (uint64_t)(m->slot_site[idx] - 1) >= m->jit.used)))
         fprintf(stderr, "hengevm: chain slot %u site %p to rx+%llx va %llx: block gen %u now %u\n", idx, (void *)hv_jit_at(m, m->slot_site[idx]), (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen);
-    uint64_t xa = m->slot_xa[idx];
+    uint64_t xa = __atomic_load_n(&m->slot_xa[idx], __ATOMIC_ACQUIRE);
+    if (xa == 1) return; /* unchained sentinel (HV_FAR_ADRP) */
     if (xa && b->shared) return; /* entered only where its slide is set: a branch from another page looks it up */
     if (xa) {
         /* From another page: only to the block in the physical page the exit's
@@ -1072,7 +1430,8 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         uint64_t host = (uint64_t)(uintptr_t)(bram->host + (page_pa - bram->pa));
         if (host - (b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != xa) return;
         pthread_mutex_lock(&m->tr_mu);
-        if (__atomic_load_n(&bram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_xpa[idx]) {
+        if ((hv_far_adrp && __atomic_load_n(&m->slot_xa[idx], __ATOMIC_ACQUIRE) != xa) ||
+            __atomic_load_n(&bram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen || m->slot_xpa[idx]) {
             pthread_mutex_unlock(&m->tr_mu);
             return;
         }
@@ -1081,7 +1440,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         bram->xhead[b->pg] = idx + 1;
         m->nxchained++;
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-        chain_site(m, idx, b);
+        chain_site(m, idx, b, NULL);
         m->stats.chained++;
         if (m->stats_interval) m->stats.xchained++;
         pthread_mutex_unlock(&m->tr_mu);
@@ -1094,12 +1453,19 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
     if (!__atomic_compare_exchange_n(slot, &expected, (uint64_t)(uintptr_t)b->code, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return;
     /* And the stub's B: a direct branch, no load. */
-    uint32_t *site = chain_site(m, idx, b);
+    int used_far = 0;
+    uint32_t *site = chain_site(m, idx, b, &used_far);
     uint32_t *cond = hv_jit_at(m, m->slot_cond[idx]);
     if (cond && site) { /* the conditional branch to that stub, too: to where the B goes */
         uint32_t insn = *cond, *stub = hv_jit_at(m, m->slot_stub[idx]);
         int ok = hv_branch_retarget(&insn, b->code - cond);
-        if (!ok && stub) insn = *cond, ok = hv_branch_retarget(&insn, (stub - HV_CHAIN_FAR_WORDS) - cond);
+        if (!ok && stub) {
+            if (hv_far_adrp) {
+                if (used_far) insn = *cond, ok = hv_branch_retarget(&insn, (stub - HV_CHAIN_FAR_ADRP_WORDS) - cond);
+            } else {
+                insn = *cond, ok = hv_branch_retarget(&insn, (stub - HV_CHAIN_FAR_WORDS) - cond);
+            }
+        }
         if (ok) {
             hv_jit_write(&m->jit, cond, &insn, 4);
             hv_jit_finish(&m->jit, cond, 1);
@@ -1259,6 +1625,7 @@ static int run_loop(HvCpu *cpu, int one) {
            CPU) or once this CPU's own timer is due. */
         if (m->tick && (kicked || (++since_tick >= 64 && (since_tick = 0, next_due && mach_absolute_time() >= next_due)))) {
             since_tick = 0;
+            if (hv_knob[HV_K_VCLOCK] && cpu->index == 0) hv_vclock_tick(m);
             next_due = m->tick(m, cpu);
             cpu->timer_due = next_due;
         }
