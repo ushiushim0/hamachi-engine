@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "gicv3.h"
+#include "state_io.h"
 
 /* A PCIe host bridge like QEMU's gpex, as vmapple uses it: ECAM config space,
    one MMIO window, legacy INTx on four SPIs (no MSI: vmapple has no ITS).
@@ -44,5 +45,11 @@ void hv_pci_add_bar(HvPciDev *d, int bar, uint64_t size, int is64);
 int hv_pcie_attach(HvPcie *p, HvPciDev *d); /* returns the slot, or -1 */
 uint64_t hv_pci_bar_addr(HvPciDev *d, int bar);
 void hv_pci_set_intx(HvPciDev *d, int level);
+
+int hv_pci_dev_save(const HvPciDev *d, HvStateBuf *b);
+int hv_pci_dev_load(HvPciDev *d, HvStateReader *r, int dry_run);
+int hv_pcie_save(const HvPcie *p, HvStateBuf *b);
+int hv_pcie_load(HvPcie *p, HvStateReader *r, int dry_run);
+void hv_pcie_rebuild_lines(HvPcie *p);
 
 #endif

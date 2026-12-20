@@ -11,6 +11,7 @@
 #include "pl011.h"
 #include "pl061.h"
 #include "pl031.h"
+#include "state_io.h"
 #include "virtio_blk.h"
 #include "virtio_input.h"
 #include "virtio_usb.h"
@@ -50,6 +51,8 @@
 #define VMAPPLE_MSI_BASE 96   /* INTIDs handed out through the MSI frame */
 #define VMAPPLE_MSI_COUNT 64
 
+typedef struct AvpRegs AvpRegs;
+
 typedef struct HvVmapple {
     uint64_t avp_rtc[8];     /* Apple virtual RTC control registers +0x00..+0x38 (only +0x18, +0x20, +0x38 are written) */
     HvMachine *m;
@@ -62,6 +65,7 @@ typedef struct HvVmapple {
     HvPcie *pcie;
     HvBdif *bdif;
     HvAes *aes;
+    AvpRegs *avp_ctrr, *avp_sealed;
     struct HvPvgLite *pvg;   /* our own graphics device (the Mac replaces it with the framework) */
     HvVirtioBlk *aux_blk, *root_blk;
     HvVirtioNet *net;
@@ -85,5 +89,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpus, uint64_t ram_size
 int hv_vmapple_load_rom(HvVmapple *b, const char *path);
 /* CPU reset: EL1, MMU off, interrupts masked, at the start of the ROM. */
 void hv_vmapple_reset_cpu(HvVmapple *b);
+/* Save/load board-owned register state (avp_rtc, panic_events, avp_ctrr, avp_sealed). */
+int hv_vmapple_board_save(HvVmapple *b, HvStateBuf *buf);
+int hv_vmapple_board_load(HvVmapple *b, HvStateReader *r, int dry_run);
 
 #endif

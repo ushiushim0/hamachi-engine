@@ -1046,3 +1046,276 @@ HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     reset(x);
     return x;
 }
+
+int hv_xhci_save(HvXhci *x, HvStateBuf *b) {
+    if (!x || !b) return -1;
+    pthread_mutex_lock(&x->mu);
+    uint64_t now = mach_absolute_time();
+    if (hv_pci_dev_save(&x->pci, b) != 0) {
+        pthread_mutex_unlock(&x->mu);
+        return -1;
+    }
+    hv_sbuf_u32(b, x->usbcmd);
+    hv_sbuf_u32(b, x->usbsts);
+    hv_sbuf_u32(b, x->dnctrl);
+    hv_sbuf_u32(b, x->config);
+    hv_sbuf_u64(b, x->dcbaap);
+    hv_sbuf_u64(b, x->cmd.dequeue);
+    hv_sbuf_i32(b, x->cmd.ccs);
+    hv_sbuf_i32(b, x->cmd_running);
+    for (int p = 0; p < HV_XHCI_PORTS; p++) hv_sbuf_u32(b, x->portsc[p]);
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        uint8_t active = x->reset_end[p] != 0 ? 1 : 0;
+        uint64_t rem = (active && x->reset_end[p] > now) ? x->reset_end[p] - now : 0;
+        hv_sbuf_u8(b, active);
+        hv_sbuf_u64(b, rem);
+    }
+    for (int i = 0; i < HV_XHCI_INTRS; i++) {
+        const struct HvXhciIntr *it = &x->intr[i];
+        uint32_t hcount = it->htail - it->hhead;
+        if (hcount > HV_XHCI_HELD) {
+            b->err = 1;
+            pthread_mutex_unlock(&x->mu);
+            return -1;
+        }
+        hv_sbuf_u32(b, it->iman);
+        hv_sbuf_u32(b, it->imod);
+        hv_sbuf_u32(b, it->erstsz);
+        hv_sbuf_u64(b, it->erstba);
+        hv_sbuf_u64(b, it->erdp);
+        hv_sbuf_u64(b, it->seg_base);
+        hv_sbuf_u32(b, it->seg_size);
+        hv_sbuf_u32(b, it->seg_index);
+        hv_sbuf_u32(b, it->index);
+        hv_sbuf_i32(b, it->pcs);
+        hv_sbuf_u32(b, hcount);
+        for (uint32_t j = 0; j < hcount; j++) {
+            uint32_t slot = (it->hhead + j) % HV_XHCI_HELD;
+            for (int k = 0; k < 4; k++) hv_sbuf_u32(b, it->held[slot][k]);
+        }
+    }
+    for (int s = 0; s <= HV_XHCI_SLOTS; s++) hv_sbuf_i32(b, x->slot_used[s]);
+    for (int s = 0; s <= HV_XHCI_SLOTS; s++) hv_sbuf_i32(b, x->slot_dev[s]);
+    for (int i = 0; i < HV_XHCI_DEVS; i++) {
+        const struct HvXhciDev *d = &x->dev[i];
+        uint32_t rcount = d->rtail - d->rhead;
+        if (rcount > HV_XHCI_REPORTS) {
+            b->err = 1;
+            pthread_mutex_unlock(&x->mu);
+            return -1;
+        }
+        hv_sbuf_i32(b, d->slot);
+        for (int e = 0; e < HV_XHCI_EPS; e++) {
+            hv_sbuf_u64(b, d->ep[e].dequeue);
+            hv_sbuf_i32(b, d->ep[e].ccs);
+        }
+        for (int e = 0; e < HV_XHCI_EPS; e++) hv_sbuf_i32(b, d->ep_running[e]);
+        hv_sbuf_i32(b, d->configured);
+        hv_sbuf_u32(b, rcount);
+        for (uint32_t j = 0; j < rcount; j++) {
+            uint32_t slot = (d->rhead + j) % HV_XHCI_REPORTS;
+            hv_sbuf_bytes(b, d->reports[slot], HV_XHCI_REPORT_MAX);
+        }
+        hv_sbuf_i32(b, d->tail_moves);
+        hv_sbuf_bytes(b, d->state, HV_XHCI_REPORT_MAX);
+    }
+    hv_sbuf_u16(b, x->touch_w_mm);
+    hv_sbuf_u16(b, x->touch_h_mm);
+    hv_sbuf_u64(b, x->delivered);
+    int err = b->err;
+    pthread_mutex_unlock(&x->mu);
+    return err ? -1 : 0;
+}
+
+int hv_xhci_load(HvXhci *x, HvStateReader *r, int dry_run) {
+    if (!x || !r) return -1;
+    size_t pci_pos = r->pos;
+    if (hv_pci_dev_load(&x->pci, r, 1) != 0) return -1;
+
+    uint32_t usbcmd = hv_sread_u32(r);
+    uint32_t usbsts = hv_sread_u32(r);
+    uint32_t dnctrl = hv_sread_u32(r);
+    uint32_t config = hv_sread_u32(r);
+    uint64_t dcbaap = hv_sread_u64(r);
+    uint64_t cmd_deq = hv_sread_u64(r);
+    int32_t cmd_ccs = hv_sread_i32(r);
+    int32_t cmd_running = hv_sread_i32(r);
+
+    if (r->err || (cmd_ccs != 0 && cmd_ccs != 1) || (cmd_running != 0 && cmd_running != 1)) {
+        r->err = 1;
+        return -1;
+    }
+
+    uint32_t portsc[HV_XHCI_PORTS];
+    uint8_t port_active[HV_XHCI_PORTS];
+    uint64_t port_rem[HV_XHCI_PORTS];
+    for (int p = 0; p < HV_XHCI_PORTS; p++) portsc[p] = hv_sread_u32(r);
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        port_active[p] = hv_sread_u8(r);
+        port_rem[p] = hv_sread_u64(r);
+        if (r->err || port_active[p] > 1) {
+            r->err = 1;
+            return -1;
+        }
+    }
+
+    struct {
+        uint32_t iman, imod, erstsz;
+        uint64_t erstba, erdp, seg_base;
+        uint32_t seg_size, seg_index, index;
+        int32_t pcs;
+        uint32_t hcount;
+        size_t held_pos;
+    } intr_meta[HV_XHCI_INTRS];
+    for (int i = 0; i < HV_XHCI_INTRS; i++) {
+        intr_meta[i].iman = hv_sread_u32(r);
+        intr_meta[i].imod = hv_sread_u32(r);
+        intr_meta[i].erstsz = hv_sread_u32(r);
+        intr_meta[i].erstba = hv_sread_u64(r);
+        intr_meta[i].erdp = hv_sread_u64(r);
+        intr_meta[i].seg_base = hv_sread_u64(r);
+        intr_meta[i].seg_size = hv_sread_u32(r);
+        intr_meta[i].seg_index = hv_sread_u32(r);
+        intr_meta[i].index = hv_sread_u32(r);
+        intr_meta[i].pcs = hv_sread_i32(r);
+        intr_meta[i].hcount = hv_sread_u32(r);
+        if (r->err || (intr_meta[i].pcs != 0 && intr_meta[i].pcs != 1) ||
+            (intr_meta[i].seg_size > 0 && intr_meta[i].index >= intr_meta[i].seg_size) ||
+            intr_meta[i].hcount > HV_XHCI_HELD) {
+            r->err = 1;
+            return -1;
+        }
+        intr_meta[i].held_pos = r->pos;
+        if (hv_sread_bytes(r, NULL, (size_t)intr_meta[i].hcount * 16u) != 0) return -1;
+    }
+
+    int32_t slot_used[HV_XHCI_SLOTS + 1];
+    int32_t slot_dev_id[HV_XHCI_SLOTS + 1];
+    for (int s = 0; s <= HV_XHCI_SLOTS; s++) {
+        slot_used[s] = hv_sread_i32(r);
+        if (r->err || (slot_used[s] != 0 && slot_used[s] != 1)) {
+            r->err = 1;
+            return -1;
+        }
+    }
+    for (int s = 0; s <= HV_XHCI_SLOTS; s++) {
+        slot_dev_id[s] = hv_sread_i32(r);
+        if (r->err || slot_dev_id[s] < 0 || slot_dev_id[s] > HV_XHCI_DEVS) {
+            r->err = 1;
+            return -1;
+        }
+    }
+
+    struct {
+        int32_t slot;
+        uint64_t ep_deq[HV_XHCI_EPS];
+        int32_t ep_ccs[HV_XHCI_EPS];
+        int32_t ep_running[HV_XHCI_EPS];
+        int32_t configured;
+        uint32_t rcount;
+        size_t rep_pos;
+        int32_t tail_moves;
+        uint8_t state[HV_XHCI_REPORT_MAX];
+    } dev_meta[HV_XHCI_DEVS];
+    for (int i = 0; i < HV_XHCI_DEVS; i++) {
+        dev_meta[i].slot = hv_sread_i32(r);
+        if (r->err || dev_meta[i].slot < 0 || dev_meta[i].slot > HV_XHCI_SLOTS) {
+            r->err = 1;
+            return -1;
+        }
+        for (int e = 0; e < HV_XHCI_EPS; e++) {
+            dev_meta[i].ep_deq[e] = hv_sread_u64(r);
+            dev_meta[i].ep_ccs[e] = hv_sread_i32(r);
+        }
+        for (int e = 0; e < HV_XHCI_EPS; e++) dev_meta[i].ep_running[e] = hv_sread_i32(r);
+        dev_meta[i].configured = hv_sread_i32(r);
+        dev_meta[i].rcount = hv_sread_u32(r);
+        if (r->err || dev_meta[i].rcount > HV_XHCI_REPORTS) {
+            r->err = 1;
+            return -1;
+        }
+        dev_meta[i].rep_pos = r->pos;
+        if (hv_sread_bytes(r, NULL, (size_t)dev_meta[i].rcount * HV_XHCI_REPORT_MAX) != 0) return -1;
+        dev_meta[i].tail_moves = hv_sread_i32(r);
+        if (hv_sread_bytes(r, dev_meta[i].state, HV_XHCI_REPORT_MAX) != 0) return -1;
+    }
+
+    uint16_t touch_w_mm = hv_sread_u16(r);
+    uint16_t touch_h_mm = hv_sread_u16(r);
+    uint64_t delivered = hv_sread_u64(r);
+    if (r->err) return -1;
+    if (dry_run) return 0;
+
+    pthread_mutex_lock(&x->mu);
+    HvStateReader pr = *r;
+    pr.pos = pci_pos;
+    if (hv_pci_dev_load(&x->pci, &pr, 0) != 0) {
+        pthread_mutex_unlock(&x->mu);
+        return -1;
+    }
+    x->usbcmd = usbcmd;
+    x->usbsts = usbsts;
+    x->dnctrl = dnctrl;
+    x->config = config;
+    x->dcbaap = dcbaap;
+    x->cmd.dequeue = cmd_deq;
+    x->cmd.ccs = cmd_ccs;
+    x->cmd_running = cmd_running;
+    uint64_t now2 = mach_absolute_time();
+    for (int p = 0; p < HV_XHCI_PORTS; p++) {
+        x->portsc[p] = portsc[p];
+        if (!port_active[p]) x->reset_end[p] = 0;
+        else if (!port_rem[p]) x->reset_end[p] = 1;
+        else x->reset_end[p] = port_rem[p] > UINT64_MAX - now2 ? UINT64_MAX : now2 + port_rem[p];
+    }
+    for (int i = 0; i < HV_XHCI_INTRS; i++) {
+        struct HvXhciIntr *it = &x->intr[i];
+        it->iman = intr_meta[i].iman;
+        it->imod = intr_meta[i].imod;
+        it->erstsz = intr_meta[i].erstsz;
+        it->erstba = intr_meta[i].erstba;
+        it->erdp = intr_meta[i].erdp;
+        it->seg_base = intr_meta[i].seg_base;
+        it->seg_size = intr_meta[i].seg_size;
+        it->seg_index = intr_meta[i].seg_index;
+        it->index = intr_meta[i].index;
+        it->pcs = intr_meta[i].pcs;
+        memset(it->held, 0, sizeof it->held);
+        HvStateReader hr = *r;
+        hr.pos = intr_meta[i].held_pos;
+        for (uint32_t j = 0; j < intr_meta[i].hcount; j++) {
+            for (int k = 0; k < 4; k++) it->held[j][k] = hv_sread_u32(&hr);
+        }
+        it->hhead = 0;
+        it->htail = intr_meta[i].hcount;
+    }
+    for (int s = 0; s <= HV_XHCI_SLOTS; s++) {
+        x->slot_used[s] = slot_used[s];
+        x->slot_dev[s] = slot_dev_id[s];
+    }
+    for (int i = 0; i < HV_XHCI_DEVS; i++) {
+        struct HvXhciDev *d = &x->dev[i];
+        d->slot = dev_meta[i].slot;
+        for (int e = 0; e < HV_XHCI_EPS; e++) {
+            d->ep[e].dequeue = dev_meta[i].ep_deq[e];
+            d->ep[e].ccs = dev_meta[i].ep_ccs[e];
+            d->ep_running[e] = dev_meta[i].ep_running[e];
+        }
+        d->configured = dev_meta[i].configured;
+        memset(d->reports, 0, sizeof d->reports);
+        HvStateReader rr = *r;
+        rr.pos = dev_meta[i].rep_pos;
+        for (uint32_t j = 0; j < dev_meta[i].rcount; j++) {
+            hv_sread_bytes(&rr, d->reports[j], HV_XHCI_REPORT_MAX);
+        }
+        d->rhead = 0;
+        d->rtail = dev_meta[i].rcount;
+        d->tail_moves = dev_meta[i].tail_moves;
+        memcpy(d->state, dev_meta[i].state, HV_XHCI_REPORT_MAX);
+    }
+    x->touch_w_mm = touch_w_mm;
+    x->touch_h_mm = touch_h_mm;
+    x->delivered = delivered;
+    pthread_mutex_unlock(&x->mu);
+    return 0;
+}

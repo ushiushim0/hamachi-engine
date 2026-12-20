@@ -105,7 +105,7 @@ static void rtc_select_write(void *opaque, uint64_t off, uint64_t v, unsigned si
      +0x20, +0x28 the physical range the locked regions must lie in   +0x50, +0x70 must be 7
    then programs region registers (+0x40.., +0xc0.., +0xd0). Nothing is enforced here: both devices are
    plain registers that keep what is written, which is all the firmware can see of them. HV_AVP_LOG logs them. */
-typedef struct {
+typedef struct AvpRegs {
     const char *name;
     int log;
     uint8_t regs[0x10000];
@@ -129,7 +129,8 @@ static void avp_regs_write(void *opaque, uint64_t off, uint64_t v, unsigned size
 
 static void avp_put(AvpRegs *r, uint64_t off, uint64_t v, unsigned size) { memcpy(r->regs + off, &v, size); }
 
-static void avp_regs_create(HvMachine *m, uint64_t ram_size) {
+static void avp_regs_create(HvVmapple *b, uint64_t ram_size) {
+    HvMachine *m = b->m;
     AvpRegs *ctrr = calloc(1, sizeof *ctrr), *sealed = calloc(1, sizeof *sealed);
     ctrr->name = "avp-ctrr", sealed->name = "avp-sealed-registers";
     ctrr->log = sealed->log = getenv("HV_AVP_LOG") != NULL;
@@ -141,6 +142,8 @@ static void avp_regs_create(HvMachine *m, uint64_t ram_size) {
     avp_put(ctrr, 0x28, VMAPPLE_MEM + ram_size, 8);
     avp_put(ctrr, 0x50, 7, 8);
     avp_put(ctrr, 0x70, 7, 8);
+    b->avp_ctrr = ctrr;
+    b->avp_sealed = sealed;
     hv_machine_add_mmio(m, VMAPPLE_CTRR, sizeof ctrr->regs, ctrr, avp_regs_read, avp_regs_write, "avp-ctrr");
     hv_machine_add_mmio(m, VMAPPLE_SEALED, sizeof sealed->regs, sealed, avp_regs_read, avp_regs_write, "avp-sealed-registers");
 }
@@ -237,6 +240,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_pvg_lite_poll(b->pvg);
     hv_virtio_blk_poll(b->root_blk);
     hv_virtio_blk_poll(b->aux_blk);
+    hv_virtio_net_poll(b->net);
     hv_xhci_poll(b->usb);
     hv_virtio_input_poll(b->keyboard);
     hv_virtio_input_poll(b->mouse);
@@ -329,7 +333,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     hv_machine_add_mmio(m, VMAPPLE_PVPANIC, 2, b, pvpanic_read, pvpanic_write, "pvpanic");
     b->pvg = hv_pvg_lite_create(m, b->gic, VMAPPLE_GFX, VMAPPLE_IOSFC, 32 + 0x11, 32 + 0x10);
     hv_machine_add_mmio(m, VMAPPLE_RTC_SELECT, 0x4000, b, rtc_select_read, rtc_select_write, "rtc-select");
-    avp_regs_create(m, ram_size);
+    avp_regs_create(b, ram_size);
     HvCfgParams p = *cfg;
     p.ram_size = ram_size;
     b->cfg = hv_cfg_create(m, VMAPPLE_CONFIG, &p);
@@ -380,4 +384,71 @@ void hv_vmapple_reset_cpu(HvVmapple *b) {
         c->pc = VMAPPLE_FIRMWARE;
         c->off = i != 0; /* secondaries wait for PSCI CPU_ON */
     }
+}
+
+#define AVP_PAGE_SIZE 4096u
+#define AVP_PAGES (0x10000u / AVP_PAGE_SIZE)
+
+static int avp_page_nonzero(const uint8_t *p) {
+    for (size_t i = 0; i < AVP_PAGE_SIZE; i++)
+        if (p[i]) return 1;
+    return 0;
+}
+
+static int avp_regs_save(const AvpRegs *ar, HvStateBuf *buf) {
+    if (!ar) return hv_sbuf_u32(buf, 0);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < AVP_PAGES; i++)
+        if (avp_page_nonzero(ar->regs + (size_t)i * AVP_PAGE_SIZE)) count++;
+    hv_sbuf_u32(buf, count);
+    for (uint32_t i = 0; i < AVP_PAGES; i++) {
+        const uint8_t *pg = ar->regs + (size_t)i * AVP_PAGE_SIZE;
+        if (!avp_page_nonzero(pg)) continue;
+        hv_sbuf_u32(buf, i);
+        hv_sbuf_bytes(buf, pg, AVP_PAGE_SIZE);
+    }
+    return buf->err ? -1 : 0;
+}
+
+static int avp_regs_load_pass(AvpRegs *ar, HvStateReader *r, int apply) {
+    uint32_t count = hv_sread_u32(r);
+    if (r->err || count > AVP_PAGES || (count > 0 && !ar)) return -1;
+    if (apply && ar) memset(ar->regs, 0, sizeof ar->regs);
+    int have_prev = 0;
+    uint32_t prev = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t pg = hv_sread_u32(r);
+        if (r->err || pg >= AVP_PAGES || (have_prev && pg <= prev)) return -1;
+        uint8_t *dst = (apply && ar) ? ar->regs + (size_t)pg * AVP_PAGE_SIZE : NULL;
+        if (hv_sread_bytes(r, dst, AVP_PAGE_SIZE) != 0) return -1;
+        prev = pg;
+        have_prev = 1;
+    }
+    return r->err ? -1 : 0;
+}
+
+int hv_vmapple_board_save(HvVmapple *b, HvStateBuf *buf) {
+    for (int i = 0; i < 8; i++) hv_sbuf_u64(buf, b->avp_rtc[i]);
+    hv_sbuf_u64(buf, b->panic_events);
+    avp_regs_save(b->avp_ctrr, buf);
+    avp_regs_save(b->avp_sealed, buf);
+    return buf->err ? -1 : 0;
+}
+
+int hv_vmapple_board_load(HvVmapple *b, HvStateReader *r, int dry_run) {
+    size_t start = r->pos;
+    for (int i = 0; i < 8; i++) (void)hv_sread_u64(r);
+    (void)hv_sread_u64(r);
+    if (r->err) return -1;
+    if (avp_regs_load_pass(b->avp_ctrr, r, 0) != 0) return -1;
+    if (avp_regs_load_pass(b->avp_sealed, r, 0) != 0) return -1;
+    if (dry_run) return 0;
+
+    /* Rewind after full validation so board state updates atomically. */
+    r->pos = start;
+    for (int i = 0; i < 8; i++) b->avp_rtc[i] = hv_sread_u64(r);
+    b->panic_events = hv_sread_u64(r);
+    if (avp_regs_load_pass(b->avp_ctrr, r, 1) != 0) return -1;
+    if (avp_regs_load_pass(b->avp_sealed, r, 1) != 0) return -1;
+    return r->err ? -1 : 0;
 }

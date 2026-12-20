@@ -235,3 +235,151 @@ void hv_vusb_flush(HvVirtioUsb *d) {
     drop_all_locked(d);
     pthread_mutex_unlock(&d->mu);
 }
+
+#define HV_VUSB_MAX_MSG_LEN (16u << 20)
+
+static int save_vusb_ring(const HvVusbMsg ring[HV_VUSB_RING], uint32_t head, uint32_t tail, HvStateBuf *b) {
+    uint32_t count = tail - head;
+    if (count > HV_VUSB_RING) {
+        b->err = 1;
+        return -1;
+    }
+    hv_sbuf_u32(b, count);
+    for (uint32_t i = 0; i < count; i++) {
+        const HvVusbMsg *m = &ring[(head + i) % HV_VUSB_RING];
+        uint8_t has_data = m->data != NULL ? 1 : 0;
+        if (m->len > HV_VUSB_MAX_MSG_LEN) {
+            b->err = 1;
+            return -1;
+        }
+        hv_sbuf_u8(b, m->type);
+        hv_sbuf_u8(b, m->ep);
+        hv_sbuf_u32(b, m->len);
+        hv_sbuf_u8(b, has_data);
+        if (has_data && m->len) hv_sbuf_bytes(b, m->data, m->len);
+    }
+    return b->err ? -1 : 0;
+}
+
+static int validate_vusb_ring(HvStateReader *r, uint32_t *out_count, size_t *out_pos) {
+    uint32_t count = hv_sread_u32(r);
+    if (r->err || count > HV_VUSB_RING) {
+        r->err = 1;
+        return -1;
+    }
+    *out_count = count;
+    *out_pos = r->pos;
+    for (uint32_t i = 0; i < count; i++) {
+        (void)hv_sread_u8(r);
+        (void)hv_sread_u8(r);
+        uint32_t len = hv_sread_u32(r);
+        uint8_t has_data = hv_sread_u8(r);
+        if (r->err || has_data > 1 || len > HV_VUSB_MAX_MSG_LEN) {
+            r->err = 1;
+            return -1;
+        }
+        if (has_data && len && hv_sread_bytes(r, NULL, len) != 0) return -1;
+    }
+    return r->err ? -1 : 0;
+}
+
+static void free_vusb_array(HvVusbMsg *arr, uint32_t count) {
+    for (uint32_t i = 0; i < count; i++) msg_free(&arr[i]);
+}
+
+static int decode_vusb_ring(const HvStateReader *src, size_t pos, uint32_t count, HvVusbMsg *dst) {
+    HvStateReader mr = *src;
+    mr.pos = pos;
+    for (uint32_t i = 0; i < count; i++) {
+        dst[i].type = hv_sread_u8(&mr);
+        dst[i].ep = hv_sread_u8(&mr);
+        dst[i].len = hv_sread_u32(&mr);
+        uint8_t has_data = hv_sread_u8(&mr);
+        dst[i].data = NULL;
+        if (has_data && dst[i].len) {
+            dst[i].data = malloc(dst[i].len);
+            if (!dst[i].data) {
+                free_vusb_array(dst, i);
+                return -1;
+            }
+            if (hv_sread_bytes(&mr, dst[i].data, dst[i].len) != 0) {
+                free_vusb_array(dst, i + 1);
+                return -1;
+            }
+        }
+    }
+    return mr.err ? -1 : 0;
+}
+
+int hv_virtio_usb_save(HvVirtioUsb *d, HvStateBuf *b) {
+    if (!d || !b) return -1;
+    pthread_mutex_lock(&d->mu);
+    int rc = 0;
+    if (hv_virtio_save(&d->vio, b) != 0 ||
+        save_vusb_ring(d->out, d->out_head, d->out_tail, b) != 0 ||
+        save_vusb_ring(d->in, d->in_head, d->in_tail, b) != 0) {
+        rc = -1;
+    } else {
+        hv_sbuf_u32(b, d->session);
+        hv_sbuf_i32(b, d->online);
+        hv_sbuf_i32(b, d->pci_on);
+        hv_sbuf_i32(b, d->rom_on);
+        if (b->err) rc = -1;
+    }
+    pthread_mutex_unlock(&d->mu);
+    return rc;
+}
+
+int hv_virtio_usb_load(HvVirtioUsb *d, HvStateReader *r, int dry_run) {
+    if (!d || !r) return -1;
+    size_t vio_pos = r->pos;
+    if (hv_virtio_load(&d->vio, r, 1) != 0) return -1;
+
+    uint32_t out_count = 0, in_count = 0;
+    size_t out_pos = 0, in_pos = 0;
+    if (validate_vusb_ring(r, &out_count, &out_pos) != 0 ||
+        validate_vusb_ring(r, &in_count, &in_pos) != 0) {
+        return -1;
+    }
+    uint32_t session = hv_sread_u32(r);
+    int32_t online = hv_sread_i32(r);
+    int32_t pci_on = hv_sread_i32(r);
+    int32_t rom_on = hv_sread_i32(r);
+    if (r->err) return -1;
+    if (dry_run) return 0;
+
+    /* Allocate every queued payload before freeing existing buffers or mutating d. */
+    HvVusbMsg new_out[HV_VUSB_RING];
+    HvVusbMsg new_in[HV_VUSB_RING];
+    memset(new_out, 0, sizeof new_out);
+    memset(new_in, 0, sizeof new_in);
+    if (decode_vusb_ring(r, out_pos, out_count, new_out) != 0) return -1;
+    if (decode_vusb_ring(r, in_pos, in_count, new_in) != 0) {
+        free_vusb_array(new_out, out_count);
+        return -1;
+    }
+
+    pthread_mutex_lock(&d->mu);
+    HvStateReader vr = *r;
+    vr.pos = vio_pos;
+    if (hv_virtio_load(&d->vio, &vr, 0) != 0) {
+        pthread_mutex_unlock(&d->mu);
+        free_vusb_array(new_out, out_count);
+        free_vusb_array(new_in, in_count);
+        return -1;
+    }
+    drop_all_locked(d);
+    memcpy(d->out, new_out, sizeof new_out);
+    d->out_head = 0;
+    d->out_tail = out_count;
+    memcpy(d->in, new_in, sizeof new_in);
+    d->in_head = 0;
+    d->in_tail = in_count;
+    d->session = session;
+    d->online = online;
+    d->pci_on = pci_on;
+    d->rom_on = rom_on;
+    pthread_cond_broadcast(&d->cv);
+    pthread_mutex_unlock(&d->mu);
+    return 0;
+}

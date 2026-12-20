@@ -302,6 +302,7 @@ void hv_flush_blocks(HvMachine *m) {
    wait for it (TLBIs, a flush). It catches up with requests on the way back. */
 static void park(HvCpu *cpu) {
     HvPerCpu *p = cpu->pc_state;
+    hv_fp_leave(cpu);
     __atomic_store_n(&p->tlb_live, 0, __ATOMIC_SEQ_CST);
     __atomic_store_n(&p->active, 0, __ATOMIC_SEQ_CST);
     hv_cpu_ack_wake(cpu); /* a CPU asleep waiting for this one's acknowledgement need not wait any more */
@@ -322,8 +323,32 @@ static void unpark(HvCpu *cpu) {
         while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
         pthread_mutex_unlock(&m->stw_mu);
     }
+    hv_fp_enter(cpu);
     __atomic_store_n(&p->tlb_live, 1, __ATOMIC_SEQ_CST);
     hv_cpu_process_requests(cpu); /* what came in while it was parked */
+}
+
+/* Variant for callers holding m->big_lock: never wait on stw_cv while holding big_lock. */
+static void unpark_with_big_lock(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    HvMachine *m = cpu->m;
+    if (!m->big_lock_on) {
+        unpark(cpu);
+        return;
+    }
+    for (;;) {
+        __atomic_store_n(&p->active, 1, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) break;
+        __atomic_store_n(&p->active, 0, __ATOMIC_SEQ_CST);
+        hv_big_unlock(m);
+        pthread_mutex_lock(&m->stw_mu);
+        while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
+        pthread_mutex_unlock(&m->stw_mu);
+        hv_big_lock(m);
+    }
+    hv_fp_enter(cpu);
+    __atomic_store_n(&p->tlb_live, 1, __ATOMIC_SEQ_CST);
+    hv_cpu_process_requests(cpu);
 }
 
 static uint32_t block_flags(HvCpu *cpu) {
@@ -1535,11 +1560,127 @@ static void stop_the_world(HvCpu *cpu) {
         pthread_mutex_unlock(&m->stw_mu);
     } else if (m->stw_active) {
         park(cpu);
-        while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
-        pthread_mutex_unlock(&m->stw_mu);
-        unpark(cpu);
+        if (m->big_lock_on) {
+            pthread_mutex_unlock(&m->stw_mu);
+            hv_big_unlock(m);
+            pthread_mutex_lock(&m->stw_mu);
+            while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
+            pthread_mutex_unlock(&m->stw_mu);
+            unpark(cpu);
+            hv_big_lock(m);
+        } else {
+            while (m->stw_active) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
+            pthread_mutex_unlock(&m->stw_mu);
+            unpark(cpu);
+        }
     } else {
         pthread_mutex_unlock(&m->stw_mu);
+    }
+}
+
+int hv_machine_pause(HvMachine *m) {
+    if (!m || hv_self != NULL) return -1;
+    pthread_mutex_lock(&m->stw_mu);
+    while (m->stw_active != 0) pthread_cond_wait(&m->stw_cv, &m->stw_mu);
+    __atomic_store_n(&m->stw_active, 2, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&m->stw_mu);
+    for (uint32_t spins = 0;; spins++) {
+        hv_machine_kick_all(m);
+        int busy = 0;
+        for (int i = 0; i < m->ncpus; i++)
+            if (m->cpus[i] && __atomic_load_n(&m->percpu[i].active, __ATOMIC_SEQ_CST) != 0) busy = 1;
+        if (!busy) return 0;
+        if (spins < 100) sched_yield();
+        else usleep(100);
+    }
+}
+
+void hv_machine_resume(HvMachine *m) {
+    if (!m) return;
+    pthread_mutex_lock(&m->stw_mu);
+    __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);
+    pthread_cond_broadcast(&m->stw_cv);
+    pthread_mutex_unlock(&m->stw_mu);
+}
+
+void hv_machine_reset_after_load(HvMachine *m) {
+    pthread_mutex_lock(&m->tr_mu);
+    hv_flush_blocks(m);
+    pthread_mutex_unlock(&m->tr_mu);
+    __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&m->vclock_wfi_ticks, 0, __ATOMIC_RELAXED);
+    memset(m->switch_flush_pc, 0, sizeof m->switch_flush_pc);
+    for (int i = 0; i < m->nram; i++) {
+        HvRam *r = &m->ram[i];
+        if (r->code_pages) memset(r->code_pages, 0, (size_t)1 << r->pages_log2);
+        if (r->page_gen) memset(r->page_gen, 0, r->npages * sizeof *r->page_gen);
+        if (r->code_mask) memset(r->code_mask, 0, r->npages * sizeof *r->code_mask);
+        if (r->code_wstart) memset(r->code_wstart, 0, r->npages * sizeof *r->code_wstart);
+        if (r->code_wend) memset(r->code_wend, 0, r->npages * sizeof *r->code_wend);
+        if (r->code_spared) memset(r->code_spared, 0, r->npages * sizeof *r->code_spared);
+        if (r->whint) memset(r->whint, 0, r->npages * HV_MAX_CPUS * sizeof *r->whint);
+        if (r->ijc_va) memset(r->ijc_va, 0, r->npages * sizeof *r->ijc_va);
+        if (r->xhead) memset(r->xhead, 0, r->npages * sizeof *r->xhead);
+        if (r->cva) memset(r->cva, 0, r->npages * sizeof *r->cva);
+    }
+    for (int i = 0; i < m->ncpus; i++) {
+        HvCpu *c = m->cpus[i];
+        if (!c) continue;
+        HvPerCpu *p = &m->percpu[i];
+        memset(p->jc, 0, sizeof p->jc);
+        if (p->ijc) memset(p->ijc, 0, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES);
+        memset(p->ijc_pages, 0, sizeof p->ijc_pages);
+        memset(p->ijc_keyed, 0, sizeof p->ijc_keyed);
+        p->ijc_keyed_count = 0;
+        p->ijc_tables_used = 0;
+        if (p->ucode) memset(p->ucode, 0, (size_t)(1u << HV_UCODE_BITS) * 8);
+        p->ucode_count = 0;
+        if (p->cid_chunks) memset(p->cid_chunks, 0, 65536 * sizeof *p->cid_chunks);
+        memset(p->last_fill, 0, sizeof p->last_fill);
+        memset(p->ijc_hint, 0, sizeof p->ijc_hint);
+        for (int k = 0; k < HV_STASHES; k++) {
+            p->stash[k].ttbr0 = 0;
+            p->stash[k].gen = 0;
+            p->stash[k].saved_gen = 0;
+            p->stash[k].n = 0;
+            p->stash[k].used = 0;
+        }
+        p->stash_clock = 0;
+        pthread_mutex_lock(&p->req_mu);
+        p->req_flags = 0;
+        p->nreq = 0;
+        p->nijc_page = 0;
+        __atomic_store_n(&p->ack_seq, __atomic_load_n(&p->req_seq, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&p->req_mu);
+        pthread_mutex_lock(&p->wake_mu);
+        p->wake_pending = 0;
+        pthread_mutex_unlock(&p->wake_mu);
+        c->excl_addr = ~0ull;
+        c->excl_size = 0;
+        c->excl_val[0] = 0;
+        c->excl_val[1] = 0;
+        c->sctlr_seen = 0;
+        c->timer_due = 0;
+        c->ttbr0_changed_at = 0;
+        c->last_stub = 0;
+        __atomic_store_n(&c->exit_req, 0, __ATOMIC_SEQ_CST);
+        c->exit_reason = 0;
+        c->vdelta = 0;
+        c->isb_seq = 0;
+        c->miss_site = 0;
+        c->nuser_fills = 0;
+        c->nkernel_fills = HV_KERNEL_FILLS + 1;
+        hv_tlb_flush(c);
+        hv_ret_clear(c);
+        c->next_cid = 1;
+        c->kernel_gen = 1;
+        c->nasid_log = 0;
+        memset(c->asid_cid, 0, sizeof c->asid_cid);
+        memset(c->cid_asid, 0, sizeof c->cid_asid);
+        memset(c->asid_base, 0, sizeof c->asid_base);
+        c->ijc_salt[0] = 0;
+        c->ijc_salt[1] = 1ull << 48;
+        hv_ijc_switch(c);
     }
 }
 
@@ -1585,7 +1726,7 @@ static int host_pointer_check(HvCpu *cpu, uint64_t prev_pc) {
 static int run_loop(HvCpu *cpu, int one) {
     HvMachine *m = cpu->m;
     uint32_t since_tick = 0;
-    uint64_t next_due = 0; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
+    uint64_t next_due = cpu->timer_due; /* host time of this CPU's next timer event, from its last tick (0: none armed) */
     uint64_t last_fault = ~0ull, prev_pc = 0;
     HvBlock *prev_b = NULL;
     uint64_t *pending_chain = NULL;
@@ -1594,7 +1735,7 @@ static int run_loop(HvCpu *cpu, int one) {
     uint32_t last_reason = HV_EXIT_BRANCH;
     int kicked = 0;           /* asked to leave since the devices were last serviced */
     hv_self = cpu;
-    unpark(cpu);
+    unpark_with_big_lock(cpu);
     for (;;) {
         if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
             stop_the_world(cpu);

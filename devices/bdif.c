@@ -206,3 +206,34 @@ HvBdif *hv_bdif_create(HvMachine *m, uint64_t pa, HvDisk *root, HvDisk *aux) {
     hv_machine_add_mmio(m, pa, 0x200000, b, bdif_read, bdif_write, "bdif");
     return b;
 }
+
+int hv_bdif_save(const HvBdif *d, HvStateBuf *b) {
+    hv_sbuf_u32(b, d->usb_qsel);
+    hv_sbuf_u32(b, d->usb_irq);
+    for (int i = 0; i < 2; i++) {
+        hv_sbuf_u64(b, d->usb_q[i].pending);
+        hv_sbuf_i32(b, d->usb_q[i].done);
+    }
+    return b->err ? -1 : 0;
+}
+
+int hv_bdif_load(HvBdif *d, HvStateReader *r, int dry_run) {
+    uint32_t usb_qsel = hv_sread_u32(r);
+    uint32_t usb_irq = hv_sread_u32(r);
+    uint64_t pending[2];
+    int32_t done[2];
+    for (int i = 0; i < 2; i++) {
+        pending[i] = hv_sread_u64(r);
+        done[i] = hv_sread_i32(r);
+    }
+    if (r->err) return -1;
+    if ((done[0] != 0 && done[0] != 1) || (done[1] != 0 && done[1] != 1)) return -1;
+    if (dry_run) return 0;
+    d->usb_qsel = usb_qsel;
+    d->usb_irq = usb_irq;
+    for (int i = 0; i < 2; i++) {
+        d->usb_q[i].pending = pending[i];
+        d->usb_q[i].done = done[i];
+    }
+    return 0;
+}

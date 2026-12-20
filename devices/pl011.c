@@ -98,3 +98,51 @@ HvPl011 *hv_pl011_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     hv_machine_add_mmio(m, pa, 0x1000, u, pl011_read, pl011_write, "pl011");
     return u;
 }
+
+int hv_pl011_save(const HvPl011 *u, HvStateBuf *b) {
+    if (u->rx_head < 0 || u->rx_head >= (int)sizeof u->rx || u->rx_count < 0 || u->rx_count > (int)sizeof u->rx) {
+        b->err = 1;
+        return -1;
+    }
+    hv_sbuf_u32(b, u->cr);
+    hv_sbuf_u32(b, u->lcr);
+    hv_sbuf_u32(b, u->ibrd);
+    hv_sbuf_u32(b, u->fbrd);
+    hv_sbuf_u32(b, u->ifls);
+    hv_sbuf_u32(b, u->imsc);
+    hv_sbuf_u32(b, u->ris);
+    hv_sbuf_u32(b, u->dmacr);
+    hv_sbuf_u32(b, (uint32_t)u->rx_head);
+    hv_sbuf_u32(b, (uint32_t)u->rx_count);
+    hv_sbuf_bytes(b, u->rx, sizeof u->rx);
+    return b->err ? -1 : 0;
+}
+
+int hv_pl011_load(HvPl011 *u, HvStateReader *r, int dry_run) {
+    uint32_t cr = hv_sread_u32(r);
+    uint32_t lcr = hv_sread_u32(r);
+    uint32_t ibrd = hv_sread_u32(r);
+    uint32_t fbrd = hv_sread_u32(r);
+    uint32_t ifls = hv_sread_u32(r);
+    uint32_t imsc = hv_sread_u32(r);
+    uint32_t ris = hv_sread_u32(r);
+    uint32_t dmacr = hv_sread_u32(r);
+    uint32_t rx_head = hv_sread_u32(r);
+    uint32_t rx_count = hv_sread_u32(r);
+    uint8_t rx[64];
+    if (hv_sread_bytes(r, rx, sizeof rx) != 0) return -1;
+    if (r->err || rx_head >= sizeof rx || rx_count > sizeof rx) return -1;
+    if (dry_run) return 0;
+    u->cr = cr;
+    u->lcr = lcr;
+    u->ibrd = ibrd;
+    u->fbrd = fbrd;
+    u->ifls = ifls;
+    u->imsc = imsc;
+    u->ris = ris;
+    u->dmacr = dmacr;
+    u->rx_head = (int)rx_head;
+    u->rx_count = (int)rx_count;
+    memcpy(u->rx, rx, sizeof u->rx);
+    return 0;
+}

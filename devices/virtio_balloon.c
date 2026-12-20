@@ -175,3 +175,56 @@ void hv_virtio_balloon_poll(HvVirtioBalloon *b) {
     fprintf(stderr, "hengevm: balloon: asking the guest for %u MB\n", target >> (20 - PFN_SHIFT));
     hv_virtio_config_changed(&b->vio);
 }
+
+int hv_virtio_balloon_save(const HvVirtioBalloon *b, HvStateBuf *buf) {
+    if (!b || !buf) return -1;
+    if (hv_virtio_save(&b->vio, buf) != 0) return -1;
+    uint32_t target = __atomic_load_n(&b->target, __ATOMIC_ACQUIRE);
+    hv_sbuf_u32(buf, target);
+    hv_sbuf_u32(buf, b->applied);
+    hv_sbuf_u64(buf, b->inflated_pfns);
+    hv_sbuf_u64(buf, b->deflated_pfns);
+    hv_sbuf_u64(buf, b->given_back);
+    hv_sbuf_u64(buf, b->taken_back);
+    hv_sbuf_u64(buf, b->partial);
+    hv_sbuf_u64(buf, b->out_of_ram);
+    hv_sbuf_u64(buf, b->failed);
+    hv_sbuf_i32(buf, b->told_pattern);
+    return buf->err ? -1 : 0;
+}
+
+int hv_virtio_balloon_load(HvVirtioBalloon *b, HvStateReader *r, int dry_run) {
+    if (!b || !r) return -1;
+    size_t vio_pos = r->pos;
+    if (hv_virtio_load(&b->vio, r, 1) != 0) return -1;
+    uint32_t target = hv_sread_u32(r);
+    uint32_t applied = hv_sread_u32(r);
+    uint64_t inflated_pfns = hv_sread_u64(r);
+    uint64_t deflated_pfns = hv_sread_u64(r);
+    uint64_t given_back = hv_sread_u64(r);
+    uint64_t taken_back = hv_sread_u64(r);
+    uint64_t partial = hv_sread_u64(r);
+    uint64_t out_of_ram = hv_sread_u64(r);
+    uint64_t failed = hv_sread_u64(r);
+    int32_t told_pattern = hv_sread_i32(r);
+    if (r->err || (told_pattern != 0 && told_pattern != 1)) {
+        r->err = 1;
+        return -1;
+    }
+    if (dry_run) return 0;
+
+    HvStateReader vr = *r;
+    vr.pos = vio_pos;
+    if (hv_virtio_load(&b->vio, &vr, 0) != 0) return -1;
+    __atomic_store_n(&b->target, target, __ATOMIC_RELEASE);
+    b->applied = applied;
+    b->inflated_pfns = inflated_pfns;
+    b->deflated_pfns = deflated_pfns;
+    b->given_back = given_back;
+    b->taken_back = taken_back;
+    b->partial = partial;
+    b->out_of_ram = out_of_ram;
+    b->failed = failed;
+    b->told_pattern = told_pattern;
+    return 0;
+}

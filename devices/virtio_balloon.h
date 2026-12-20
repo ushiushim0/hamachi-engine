@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "virtio.h"
+#include "state_io.h"
 
 /* virtio memory balloon (device type 5), which macOS drives with AppleVirtIOBalloon. The host asks for a
    number of pages; the guest's kernel takes that many from its own free memory (dropping caches if it must)
@@ -31,5 +32,8 @@ void hv_virtio_balloon_set_target(HvVirtioBalloon *b, uint64_t bytes);
 uint64_t hv_virtio_balloon_actual(const HvVirtioBalloon *b);
 /* Device lock held (the machine tick): tells the guest about a new target. */
 void hv_virtio_balloon_poll(HvVirtioBalloon *b);
+/* Snapshot save/load (returns 0 on success, -1 on error). */
+int hv_virtio_balloon_save(const HvVirtioBalloon *b, HvStateBuf *buf);
+int hv_virtio_balloon_load(HvVirtioBalloon *b, HvStateReader *r, int dry_run);
 
 #endif

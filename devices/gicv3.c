@@ -468,3 +468,169 @@ HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa) {
     m->mmio[m->nmmio - 1].self_locked = 1;
     return g;
 }
+
+static int check_bits(const uint8_t *p, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (p[i] > 1) return -1;
+    return 0;
+}
+
+static int read_bits(HvStateReader *r, uint8_t *dst, size_t n, int apply) {
+    if (apply) return hv_sread_bytes(r, dst, n);
+    if (r->err || n > r->len - r->pos) {
+        r->err = 1;
+        return -1;
+    }
+    if (check_bits(r->data + r->pos, n) != 0) return -1;
+    r->pos += n;
+    return 0;
+}
+
+static int gicv3_load_pass(HvGic *g, HvStateReader *r, int apply) {
+    uint32_t expected_nc = (uint32_t)ncpus(g);
+    uint32_t ctlr = hv_sread_u32(r);
+    uint32_t nc = hv_sread_u32(r);
+    if (r->err || nc != expected_nc || nc > HV_MAX_CPUS) return -1;
+    if (apply) g->ctlr = ctlr;
+
+    if (read_bits(r, g->group, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (read_bits(r, g->grpmod, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (read_bits(r, g->enabled, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (read_bits(r, g->latch, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (read_bits(r, g->level, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (read_bits(r, g->active, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    if (hv_sread_bytes(r, apply ? g->priority : NULL, HV_GIC_NUM_IRQS) != 0) return -1;
+    if (read_bits(r, g->edge, HV_GIC_NUM_IRQS, apply) != 0) return -1;
+    for (int i = 0; i < HV_GIC_NUM_IRQS; i++) {
+        uint64_t rt = hv_sread_u64(r);
+        if (apply) g->route[i] = rt;
+    }
+    if (r->err) return -1;
+
+    if (apply) {
+        memset(g->spi_on, 0, sizeof g->spi_on);
+        for (int i = 32; i < HV_GIC_NUM_IRQS; i++)
+            if (g->enabled[i]) g->spi_on[i / 64] |= 1ull << (i % 64);
+    }
+
+    for (uint32_t c = 0; c < nc; c++) {
+        HvGicCpu *k = &g->cpu[c];
+        if (read_bits(r, k->group, 32, apply) != 0) return -1;
+        if (read_bits(r, k->grpmod, 32, apply) != 0) return -1;
+        if (read_bits(r, k->enabled, 32, apply) != 0) return -1;
+        if (read_bits(r, k->latch, 32, apply) != 0) return -1;
+        if (read_bits(r, k->level, 32, apply) != 0) return -1;
+        if (read_bits(r, k->active, 32, apply) != 0) return -1;
+        if (hv_sread_bytes(r, apply ? k->priority : NULL, 32) != 0) return -1;
+        if (read_bits(r, k->edge, 32, apply) != 0) return -1;
+
+        uint32_t waker = hv_sread_u32(r);
+        uint64_t pmr = hv_sread_u64(r);
+        uint64_t bpr0 = hv_sread_u64(r);
+        uint64_t bpr1 = hv_sread_u64(r);
+        uint64_t icc_ctlr = hv_sread_u64(r);
+        uint64_t igrpen0 = hv_sread_u64(r);
+        uint64_t igrpen1 = hv_sread_u64(r);
+        uint64_t sre = hv_sread_u64(r);
+        uint64_t ap0r = hv_sread_u64(r);
+        uint64_t ap1r = hv_sread_u64(r);
+        uint32_t depth = hv_sread_u32(r);
+        if (r->err || depth > 32) return -1;
+
+        if (apply) {
+            k->waker = waker;
+            k->pmr = pmr;
+            k->bpr0 = bpr0;
+            k->bpr1 = bpr1;
+            k->icc_ctlr = icc_ctlr;
+            k->igrpen0 = igrpen0;
+            k->igrpen1 = igrpen1;
+            k->sre = sre;
+            k->ap0r = ap0r;
+            k->ap1r = ap1r;
+            k->depth = (int)depth;
+        }
+        for (uint32_t j = 0; j < depth; j++) {
+            uint16_t intid = hv_sread_u16(r);
+            uint8_t prio = hv_sread_u8(r);
+            uint8_t grp = hv_sread_u8(r);
+            if (r->err || intid >= HV_GIC_NUM_IRQS || grp > 1) return -1;
+            if (apply) {
+                k->stack[j].intid = intid;
+                k->stack[j].prio = prio;
+                k->stack[j].group = grp;
+            }
+        }
+        if (apply && depth < 32) memset(&k->stack[depth], 0, (32 - depth) * sizeof k->stack[0]);
+    }
+    return r->err ? -1 : 0;
+}
+
+int hv_gicv3_save(HvGic *g, HvStateBuf *b) {
+    pthread_mutex_lock(&g->mu);
+    uint32_t nc = (uint32_t)ncpus(g);
+    if (nc > HV_MAX_CPUS) {
+        b->err = 1;
+        pthread_mutex_unlock(&g->mu);
+        return -1;
+    }
+    hv_sbuf_u32(b, g->ctlr);
+    hv_sbuf_u32(b, nc);
+    hv_sbuf_bytes(b, g->group, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->grpmod, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->enabled, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->latch, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->level, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->active, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->priority, HV_GIC_NUM_IRQS);
+    hv_sbuf_bytes(b, g->edge, HV_GIC_NUM_IRQS);
+    for (int i = 0; i < HV_GIC_NUM_IRQS; i++) hv_sbuf_u64(b, g->route[i]);
+
+    for (uint32_t c = 0; c < nc; c++) {
+        const HvGicCpu *k = &g->cpu[c];
+        if (k->depth < 0 || k->depth > 32) {
+            b->err = 1;
+            pthread_mutex_unlock(&g->mu);
+            return -1;
+        }
+        hv_sbuf_bytes(b, k->group, 32);
+        hv_sbuf_bytes(b, k->grpmod, 32);
+        hv_sbuf_bytes(b, k->enabled, 32);
+        hv_sbuf_bytes(b, k->latch, 32);
+        hv_sbuf_bytes(b, k->level, 32);
+        hv_sbuf_bytes(b, k->active, 32);
+        hv_sbuf_bytes(b, k->priority, 32);
+        hv_sbuf_bytes(b, k->edge, 32);
+        hv_sbuf_u32(b, k->waker);
+        hv_sbuf_u64(b, k->pmr);
+        hv_sbuf_u64(b, k->bpr0);
+        hv_sbuf_u64(b, k->bpr1);
+        hv_sbuf_u64(b, k->icc_ctlr);
+        hv_sbuf_u64(b, k->igrpen0);
+        hv_sbuf_u64(b, k->igrpen1);
+        hv_sbuf_u64(b, k->sre);
+        hv_sbuf_u64(b, k->ap0r);
+        hv_sbuf_u64(b, k->ap1r);
+        hv_sbuf_u32(b, (uint32_t)k->depth);
+        for (int j = 0; j < k->depth; j++) {
+            hv_sbuf_u16(b, k->stack[j].intid);
+            hv_sbuf_u8(b, k->stack[j].prio);
+            hv_sbuf_u8(b, k->stack[j].group);
+        }
+    }
+    int err = b->err;
+    pthread_mutex_unlock(&g->mu);
+    return err ? -1 : 0;
+}
+
+int hv_gicv3_load(HvGic *g, HvStateReader *r, int dry_run) {
+    size_t start = r->pos;
+    if (gicv3_load_pass(g, r, 0) != 0) return -1;
+    if (dry_run) return 0;
+    /* Pass 1 validated every field without touching g; rewind to apply atomically. */
+    r->pos = start;
+    pthread_mutex_lock(&g->mu);
+    int rc = gicv3_load_pass(g, r, 1);
+    pthread_mutex_unlock(&g->mu);
+    return rc;
+}

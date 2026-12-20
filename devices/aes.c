@@ -191,3 +191,72 @@ HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int i
     hv_machine_add_mmio(m, pa2, 0x4000, a, aes2_read, aes2_write, "aes2");
     return a;
 }
+
+int hv_aes_save(const HvAes *a, HvStateBuf *b) {
+    if (a->fifo_idx > 9 || a->key[0].len > sizeof a->key[0].key || a->key[1].len > sizeof a->key[1].key) {
+        b->err = 1;
+        return -1;
+    }
+    hv_sbuf_u32(b, a->status);
+    hv_sbuf_u32(b, a->q_status);
+    hv_sbuf_u32(b, a->irq_status);
+    hv_sbuf_u32(b, a->irq_enable);
+    hv_sbuf_u32(b, a->watermark);
+    hv_sbuf_u32(b, a->flag_info);
+    for (int i = 0; i < 9; i++) hv_sbuf_u32(b, a->fifo[i]);
+    hv_sbuf_u32(b, a->fifo_idx);
+    for (int i = 0; i < 2; i++) {
+        hv_sbuf_u32(b, a->key[i].len);
+        hv_sbuf_bytes(b, a->key[i].key, sizeof a->key[i].key);
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) hv_sbuf_u32(b, a->iv[i][j]);
+    hv_sbuf_i32(b, a->encrypt);
+    hv_sbuf_i32(b, a->cbc);
+    return b->err ? -1 : 0;
+}
+
+int hv_aes_load(HvAes *a, HvStateReader *r, int dry_run) {
+    uint32_t status = hv_sread_u32(r);
+    uint32_t q_status = hv_sread_u32(r);
+    uint32_t irq_status = hv_sread_u32(r);
+    uint32_t irq_enable = hv_sread_u32(r);
+    uint32_t watermark = hv_sread_u32(r);
+    uint32_t flag_info = hv_sread_u32(r);
+    uint32_t fifo[9];
+    for (int i = 0; i < 9; i++) fifo[i] = hv_sread_u32(r);
+    uint32_t fifo_idx = hv_sread_u32(r);
+    uint32_t key_len[2];
+    uint8_t key_bytes[2][32];
+    for (int i = 0; i < 2; i++) {
+        key_len[i] = hv_sread_u32(r);
+        if (hv_sread_bytes(r, key_bytes[i], sizeof key_bytes[i]) != 0) return -1;
+    }
+    uint32_t iv[4][4];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) iv[i][j] = hv_sread_u32(r);
+    int32_t encrypt = hv_sread_i32(r);
+    int32_t cbc = hv_sread_i32(r);
+    if (r->err) return -1;
+    if (fifo_idx > 9) return -1;
+    if (key_len[0] > sizeof a->key[0].key || key_len[1] > sizeof a->key[1].key) return -1;
+    if ((encrypt != 0 && encrypt != 1) || (cbc != 0 && cbc != 1)) return -1;
+    if (dry_run) return 0;
+    a->status = status;
+    a->q_status = q_status;
+    a->irq_status = irq_status;
+    a->irq_enable = irq_enable;
+    a->watermark = watermark;
+    a->flag_info = flag_info;
+    for (int i = 0; i < 9; i++) a->fifo[i] = fifo[i];
+    a->fifo_idx = fifo_idx;
+    for (int i = 0; i < 2; i++) {
+        a->key[i].len = key_len[i];
+        memcpy(a->key[i].key, key_bytes[i], sizeof a->key[i].key);
+    }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) a->iv[i][j] = iv[i][j];
+    a->encrypt = encrypt;
+    a->cbc = cbc;
+    return 0;
+}

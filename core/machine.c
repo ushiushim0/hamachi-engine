@@ -56,13 +56,25 @@ static void knobs_init(void) {
 #endif
 }
 
+int (*hv_knob_other)(const char *name, int value);
+
 int hv_knob_set(HvMachine *m, const char *name, int value) {
+    if (hv_knob_other && hv_knob_other(name, value)) return 1;
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
-            hv_knob[i] = value;
+            int old = hv_knob[i];
             if (i == HV_K_VCLOCK) {
+                if (old != 0 && value == 0) {
+                    uint64_t cur_g = hv_counter();
+                    hv_knob[i] = value;
+                    hv_clock_set(cur_g, 256);
+                } else {
+                    hv_knob[i] = value;
+                    if (value != 0) hv_vclock_init();
+                }
                 __atomic_store_n(&m->vclock_wfi_ticks, 0, __ATOMIC_RELAXED);
-                hv_vclock_init();
+            } else {
+                hv_knob[i] = value;
             }
             __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
             hv_machine_kick_all(m);
@@ -685,4 +697,168 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->sctlr_el1 = 0x30d00800;
     cpu->nkernel_fills = HV_KERNEL_FILLS + 1; /* nothing is logged yet: make every entry invalid */
     hv_tlb_flush(cpu);
+}
+
+int hv_cpu_save(const HvCpu *cpu, HvStateBuf *b) {
+    if (!cpu || !b) return -1;
+    for (int i = 0; i < 31; i++) hv_sbuf_u64(b, cpu->x[i]);
+    hv_sbuf_u64(b, cpu->sp);
+    hv_sbuf_u64(b, cpu->pc);
+    hv_sbuf_u64(b, cpu->nzcv);
+    for (int i = 0; i < 32; i++) {
+        hv_sbuf_u64(b, (uint64_t)cpu->v[i]);
+        hv_sbuf_u64(b, (uint64_t)(cpu->v[i] >> 64));
+    }
+    hv_sbuf_u64(b, cpu->fpcr);
+    hv_sbuf_u64(b, cpu->fpsr);
+    hv_sbuf_u64(b, cpu->tpidr_el0);
+    hv_sbuf_u64(b, cpu->tpidrro_el0);
+    hv_sbuf_u64(b, cpu->tpidr_el1);
+    hv_sbuf_u64(b, cpu->elr_el1);
+    hv_sbuf_u64(b, cpu->spsr_el1);
+    hv_sbuf_u64(b, cpu->sp_el0);
+    hv_sbuf_u64(b, cpu->daif);
+    hv_sbuf_u64(b, cpu->sp_el1);
+    hv_sbuf_u64(b, cpu->pstate_extra);
+    hv_sbuf_u64(b, cpu->sctlr_el1);
+    hv_sbuf_u64(b, cpu->esr_el1);
+    hv_sbuf_u64(b, cpu->far_el1);
+    hv_sbuf_u32(b, cpu->spsel);
+    hv_sbuf_u64(b, cpu->tcr_el1);
+    hv_sbuf_u64(b, cpu->ttbr0_el1);
+    hv_sbuf_u64(b, cpu->ttbr1_el1);
+    hv_sbuf_u64(b, cpu->par_el1);
+    hv_sbuf_u64(b, cpu->contextidr_el1);
+    hv_sbuf_u64(b, cpu->cpacr_el1);
+    hv_sbuf_u64(b, cpu->vbar_el1);
+    hv_sbuf_u64(b, cpu->cntkctl_el1);
+    hv_sbuf_u32(b, cpu->el);
+    hv_sbuf_u64(b, cpu->mair_el1);
+    hv_sbuf_u64(b, cpu->amair_el1);
+    hv_sbuf_u64(b, cpu->afsr0_el1);
+    hv_sbuf_u64(b, cpu->afsr1_el1);
+    hv_sbuf_u64(b, cpu->mdscr_el1);
+    hv_sbuf_u64(b, cpu->csselr_el1);
+    hv_sbuf_u64(b, cpu->actlr_el1);
+    hv_sbuf_u64(b, cpu->cntv_ctl);
+    hv_sbuf_u64(b, cpu->cntv_cval);
+    hv_sbuf_u64(b, cpu->cntp_ctl);
+    hv_sbuf_u64(b, cpu->cntp_cval);
+    hv_sbuf_u64(b, cpu->cntvoff);
+    hv_sbuf_u64(b, cpu->mpidr);
+    hv_sbuf_u32(b, cpu->index);
+    hv_sbuf_u64(b, cpu->icount);
+    hv_sbuf_i32(b, (int32_t)cpu->halted);
+    hv_sbuf_i32(b, (int32_t)cpu->off);
+    return b->err ? -1 : 0;
+}
+
+int hv_cpu_load(HvCpu *cpu, HvStateReader *r, int dry_run) {
+    if (!cpu || !r) return -1;
+    uint64_t x[31];
+    for (int i = 0; i < 31; i++) x[i] = hv_sread_u64(r);
+    uint64_t sp = hv_sread_u64(r);
+    uint64_t pc = hv_sread_u64(r);
+    uint64_t nzcv = hv_sread_u64(r);
+    __uint128_t v[32];
+    for (int i = 0; i < 32; i++) {
+        uint64_t lo = hv_sread_u64(r);
+        uint64_t hi = hv_sread_u64(r);
+        v[i] = (__uint128_t)lo | ((__uint128_t)hi << 64);
+    }
+    uint64_t fpcr = hv_sread_u64(r);
+    uint64_t fpsr = hv_sread_u64(r);
+    uint64_t tpidr_el0 = hv_sread_u64(r);
+    uint64_t tpidrro_el0 = hv_sread_u64(r);
+    uint64_t tpidr_el1 = hv_sread_u64(r);
+    uint64_t elr_el1 = hv_sread_u64(r);
+    uint64_t spsr_el1 = hv_sread_u64(r);
+    uint64_t sp_el0 = hv_sread_u64(r);
+    uint64_t daif = hv_sread_u64(r);
+    uint64_t sp_el1 = hv_sread_u64(r);
+    uint64_t pstate_extra = hv_sread_u64(r);
+    uint64_t sctlr_el1 = hv_sread_u64(r);
+    uint64_t esr_el1 = hv_sread_u64(r);
+    uint64_t far_el1 = hv_sread_u64(r);
+    uint32_t spsel = hv_sread_u32(r);
+    uint64_t tcr_el1 = hv_sread_u64(r);
+    uint64_t ttbr0_el1 = hv_sread_u64(r);
+    uint64_t ttbr1_el1 = hv_sread_u64(r);
+    uint64_t par_el1 = hv_sread_u64(r);
+    uint64_t contextidr_el1 = hv_sread_u64(r);
+    uint64_t cpacr_el1 = hv_sread_u64(r);
+    uint64_t vbar_el1 = hv_sread_u64(r);
+    uint64_t cntkctl_el1 = hv_sread_u64(r);
+    uint32_t el = hv_sread_u32(r);
+    uint64_t mair_el1 = hv_sread_u64(r);
+    uint64_t amair_el1 = hv_sread_u64(r);
+    uint64_t afsr0_el1 = hv_sread_u64(r);
+    uint64_t afsr1_el1 = hv_sread_u64(r);
+    uint64_t mdscr_el1 = hv_sread_u64(r);
+    uint64_t csselr_el1 = hv_sread_u64(r);
+    uint64_t actlr_el1 = hv_sread_u64(r);
+    uint64_t cntv_ctl = hv_sread_u64(r);
+    uint64_t cntv_cval = hv_sread_u64(r);
+    uint64_t cntp_ctl = hv_sread_u64(r);
+    uint64_t cntp_cval = hv_sread_u64(r);
+    uint64_t cntvoff = hv_sread_u64(r);
+    uint64_t mpidr = hv_sread_u64(r);
+    uint32_t index = hv_sread_u32(r);
+    uint64_t icount = hv_sread_u64(r);
+    int32_t halted = hv_sread_i32(r);
+    int32_t off = hv_sread_i32(r);
+    if (r->err || el > 1 || spsel > 1 || index != cpu->index || (off != 0 && off != 1)) return -1;
+    if (dry_run) return 0;
+    for (int i = 0; i < 31; i++) cpu->x[i] = x[i];
+    cpu->sp = sp;
+    cpu->pc = pc;
+    cpu->nzcv = nzcv;
+    for (int i = 0; i < 32; i++) cpu->v[i] = v[i];
+    cpu->fpcr = fpcr;
+    cpu->fpsr = fpsr;
+    cpu->tpidr_el0 = tpidr_el0;
+    cpu->tpidrro_el0 = tpidrro_el0;
+    cpu->tpidr_el1 = tpidr_el1;
+    cpu->elr_el1 = elr_el1;
+    cpu->spsr_el1 = spsr_el1;
+    cpu->sp_el0 = sp_el0;
+    cpu->daif = daif;
+    cpu->sp_el1 = sp_el1;
+    cpu->pstate_extra = pstate_extra;
+    cpu->sctlr_el1 = sctlr_el1;
+    cpu->esr_el1 = esr_el1;
+    cpu->far_el1 = far_el1;
+    cpu->spsel = spsel;
+    cpu->tcr_el1 = tcr_el1;
+    cpu->ttbr0_el1 = ttbr0_el1;
+    cpu->ttbr1_el1 = ttbr1_el1;
+    cpu->par_el1 = par_el1;
+    cpu->contextidr_el1 = contextidr_el1;
+    cpu->cpacr_el1 = cpacr_el1;
+    cpu->vbar_el1 = vbar_el1;
+    cpu->cntkctl_el1 = cntkctl_el1;
+    cpu->el0_cnt = (uint32_t)(cntkctl_el1 & 3);
+    cpu->el = el;
+    cpu->mair_el1 = mair_el1;
+    cpu->amair_el1 = amair_el1;
+    cpu->afsr0_el1 = afsr0_el1;
+    cpu->afsr1_el1 = afsr1_el1;
+    cpu->mdscr_el1 = mdscr_el1;
+    cpu->csselr_el1 = csselr_el1;
+    cpu->actlr_el1 = actlr_el1;
+    cpu->cntv_ctl = cntv_ctl;
+    cpu->cntv_cval = cntv_cval;
+    cpu->cntp_ctl = cntp_ctl;
+    cpu->cntp_cval = cntp_cval;
+    cpu->cntvoff = cntvoff;
+    cpu->mpidr = mpidr;
+    cpu->index = index;
+    cpu->icount = icount;
+    cpu->halted = halted;
+    cpu->off = off;
+    cpu->excl_addr = ~0ull;
+    cpu->excl_size = 0;
+    cpu->excl_val[0] = 0;
+    cpu->excl_val[1] = 0;
+    return 0;
 }

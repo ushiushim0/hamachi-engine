@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "machine.h"
+#include "state_io.h"
 
 /* GICv3 with one security state (DS=1), no LPIs or ITS: the distributor, one
    redistributor per CPU, and each CPU's ICC_* system registers. INTIDs 0-15
@@ -53,5 +54,8 @@ void hv_gicv3_set_ppi(HvGic *g, int cpu, int intid, int level);
 void hv_gicv3_pend(HvGic *g, int intid);
 /* Recompute every CPU's IRQ and FIQ inputs (waking any that just got one). */
 void hv_gicv3_update(HvGic *g);
+/* Save/load distributor, redistributor, and CPU interface state. */
+int hv_gicv3_save(HvGic *g, HvStateBuf *b);
+int hv_gicv3_load(HvGic *g, HvStateReader *r, int dry_run);
 
 #endif

@@ -156,3 +156,44 @@ HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam
     hv_machine_add_mmio(m, mmio_pa, mmio_size, p, window_read, window_write, "pcie-mmio");
     return p;
 }
+
+int hv_pci_dev_save(const HvPciDev *d, HvStateBuf *b) {
+    if (!d || !b) return -1;
+    hv_sbuf_i32(b, (int32_t)d->slot);
+    hv_sbuf_bytes(b, d->config, sizeof d->config);
+    hv_sbuf_i32(b, (int32_t)d->intx);
+    return b->err ? -1 : 0;
+}
+
+int hv_pci_dev_load(HvPciDev *d, HvStateReader *r, int dry_run) {
+    if (!d || !r) return -1;
+    int32_t slot = hv_sread_i32(r);
+    uint8_t config[4096];
+    hv_sread_bytes(r, config, sizeof config);
+    int32_t intx = hv_sread_i32(r);
+    if (r->err) return -1;
+    if (slot != d->slot) return -1;
+    if (intx != 0 && intx != 1) return -1;
+    if (!dry_run) {
+        memcpy(d->config, config, sizeof d->config);
+        d->intx = intx;
+    }
+    return 0;
+}
+
+int hv_pcie_save(const HvPcie *p, HvStateBuf *b) {
+    if (!p || !b) return -1;
+    return hv_pci_dev_save(&p->bridge, b);
+}
+
+int hv_pcie_load(HvPcie *p, HvStateReader *r, int dry_run) {
+    if (!p || !r) return -1;
+    return hv_pci_dev_load(&p->bridge, r, dry_run);
+}
+
+void hv_pcie_rebuild_lines(HvPcie *p) {
+    if (!p) return;
+    /* Recompute counts without calling hv_gicv3_set_irq: GIC state is restored separately. */
+    for (int s = 0; s < HV_PCI_SLOTS; s++)
+        p->line_count[s] = (p->dev[s] && p->dev[s]->intx) ? 1 : 0;
+}

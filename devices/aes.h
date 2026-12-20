@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "gicv3.h"
+#include "state_io.h"
 
 /* The vmapple AES engine (QEMU's hw/vmapple/aes.c): commands are pushed one
    word at a time into a FIFO; DATA commands DMA through AES-ECB or AES-CBC.
@@ -26,5 +27,7 @@ typedef struct HvAes {
 } HvAes;
 
 HvAes *hv_aes_create(HvMachine *m, HvGic *gic, uint64_t pa1, uint64_t pa2, int intid);
+int hv_aes_save(const HvAes *a, HvStateBuf *b);
+int hv_aes_load(HvAes *a, HvStateReader *r, int dry_run);
 
 #endif

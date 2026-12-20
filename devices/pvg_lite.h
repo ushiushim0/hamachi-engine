@@ -1,9 +1,11 @@
 #ifndef HENGEVM_PVG_LITE_H
 #define HENGEVM_PVG_LITE_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "gicv3.h"
+#include "state_io.h"
 
 /* HengeVM's own graphics device, for hosts without
    ParavirtualizedGraphics.framework (iOS). It speaks the protocol of Apple's
@@ -47,8 +49,19 @@ void hv_pvg_lite_complete(HvPvgLite *p, uint32_t channel, uint32_t stamp);
 
 /* The size macOS is told its screen is. Set before the machine starts; default 1920 x 1080. */
 void hv_pvg_lite_set_mode(uint32_t width, uint32_t height);
+void hv_pvg_lite_get_mode(uint32_t *width, uint32_t *height);
 void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
 /* Hot-resize the display at runtime: updates the shared display page, bumps seq, and signals the guest. */
 void hv_pvg_lite_resize(HvPvgLite *p, uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm);
+
+HvPvgMetal *hv_pvg_lite_get_metal(HvPvgLite *p);
+void hv_pvg_lite_quiesce(HvPvgLite *p);
+int hv_pvg_lite_save(HvPvgLite *p, HvStateBuf *b);
+int hv_pvg_lite_load(HvPvgLite *p, HvStateReader *r, int dry_run);
+
+/* Part 2 GPU backend hooks (weak default stubs in pvg_lite.c). */
+void hv_pvg_metal_quiesce(HvPvgMetal *m);
+int hv_pvg_metal_save(HvPvgMetal *m, uint8_t **out_buf, size_t *out_len);
+int hv_pvg_metal_load(HvPvgMetal *m, const uint8_t *buf, size_t len);
 
 #endif

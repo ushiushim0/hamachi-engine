@@ -23,5 +23,8 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len);
 int hv_disk_readv(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt, uint64_t total_len);
 int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt, uint64_t total_len);
 int hv_disk_flush(HvDisk *d);
+/* HV_DISK_OVERLAY's written blocks to a file and back (nothing without an overlay). 0, or -1. */
+int hv_disk_overlay_write(HvDisk *d, const char *path);
+int hv_disk_overlay_read(HvDisk *d, const char *path);
 
 #endif

@@ -57,9 +57,26 @@ static int npfd;
 uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
+static SlirpConfig saved_cfg;
+static int slirp_running;
+static pthread_mutex_t ctrl_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t ctrl_cv = PTHREAD_COND_INITIALIZER;
+static int pause_req, paused, pause_depth;
 
 void hv_net_set_share_socket(const char *path) {
     snprintf(share_socket, sizeof share_socket, "%s", path ? path : "");
+}
+
+static void free_queue(Queue *q) {
+    pthread_mutex_lock(&q->mu);
+    while (q->head != q->tail) {
+        Frame *f = &q->f[q->head++ % QUEUE];
+        free(f->data);
+        f->data = NULL;
+        f->len = 0;
+    }
+    q->head = q->tail = 0;
+    pthread_mutex_unlock(&q->mu);
 }
 
 static int push(Queue *q, const uint8_t *data, uint32_t len) {
@@ -198,6 +215,16 @@ static const SlirpCb callbacks = {
 static void *net_thread(void *unused) {
     (void)unused;
     for (;;) {
+        pthread_mutex_lock(&ctrl_mu);
+        if (pause_req) {
+            paused = 1;
+            pthread_cond_broadcast(&ctrl_cv);
+            while (pause_req) pthread_cond_wait(&ctrl_cv, &ctrl_mu);
+            paused = 0;
+            pthread_cond_broadcast(&ctrl_cv);
+        }
+        pthread_mutex_unlock(&ctrl_mu);
+        if (!slirp) return NULL;
         uint32_t timeout = 1000;
         int64_t now = now_ms();
         for (int i = 0; i < MAX_TIMERS; i++)
@@ -275,6 +302,68 @@ void hv_net_poll(void) {
     }
 }
 
+static void configure_slirp(Slirp *s) {
+    if (getenv("HV_NET_FWD")) { /* debugging: "hostport:guestport", from this Mac's loopback into the guest */
+        int hp, gp;
+        struct in_addr h, g;
+        if (sscanf(getenv("HV_NET_FWD"), "%d:%d", &hp, &gp) == 2) {
+            inet_pton(AF_INET, "127.0.0.1", &h);
+            inet_pton(AF_INET, "10.0.2.15", &g);
+            if (slirp_add_hostfwd(s, 0, h, hp, g, gp) != 0) fprintf(stderr, "hengevm: no forward for port %d\n", hp);
+        }
+    }
+    if (share_socket[0]) { /* 10.0.2.4:80 is the shared folder and clipboard: see share.c */
+        struct in_addr addr;
+        inet_pton(AF_INET, HV_SHARE_ADDR, &addr);
+        if (slirp_add_unix(s, share_socket, &addr, 80) != 0) fprintf(stderr, "hengevm: net: no route to the shared folder\n");
+    }
+}
+
+void hv_net_quiesce(void) {
+    if (!__atomic_load_n(&slirp_running, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&ctrl_mu);
+    pause_depth++;
+    pause_req = 1;
+    char c = 0;
+    (void)!write(wake_pipe[1], &c, 1);
+    while (!paused) pthread_cond_wait(&ctrl_cv, &ctrl_mu);
+    pthread_mutex_unlock(&ctrl_mu);
+}
+
+void hv_net_resume(void) {
+    if (!__atomic_load_n(&slirp_running, __ATOMIC_ACQUIRE)) return;
+    pthread_mutex_lock(&ctrl_mu);
+    if (pause_depth > 0 && --pause_depth == 0) {
+        pause_req = 0;
+        pthread_cond_broadcast(&ctrl_cv);
+    }
+    pthread_mutex_unlock(&ctrl_mu);
+}
+
+void hv_net_reset(void) {
+    if (!__atomic_load_n(&slirp_running, __ATOMIC_ACQUIRE)) return;
+    hv_net_quiesce();
+    free_queue(&to_host);
+    free_queue(&to_guest);
+    char buf[64];
+    while (read(wake_pipe[0], buf, sizeof buf) > 0) {}
+    if (slirp) slirp_cleanup(slirp);
+    memset(timers, 0, sizeof timers);
+    slirp = slirp_new(&saved_cfg, &callbacks, NULL);
+    if (!slirp) {
+        fprintf(stderr, "hengevm: net: failed to recreate slirp\n");
+        __atomic_store_n(&slirp_running, 0, __ATOMIC_RELEASE);
+        pthread_mutex_lock(&ctrl_mu);
+        if (pause_depth > 0) pause_depth--;
+        if (pause_depth == 0) pause_req = 0;
+        pthread_cond_broadcast(&ctrl_cv);
+        pthread_mutex_unlock(&ctrl_mu);
+        return;
+    }
+    configure_slirp(slirp);
+    hv_net_resume();
+}
+
 int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     machine = m;
     pthread_mutex_init(&to_guest.mu, NULL);
@@ -294,25 +383,18 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     cfg.vhostname = "hengevm";
     cfg.if_mtu = 1500;
     cfg.if_mru = 1500;
+    saved_cfg = cfg;
     slirp = slirp_new(&cfg, &callbacks, NULL);
     if (!slirp) return -1;
-    if (getenv("HV_NET_FWD")) { /* debugging: "hostport:guestport", from this Mac's loopback into the guest */
-        int hp, gp;
-        struct in_addr h, g;
-        if (sscanf(getenv("HV_NET_FWD"), "%d:%d", &hp, &gp) == 2) {
-            inet_pton(AF_INET, "127.0.0.1", &h);
-            inet_pton(AF_INET, "10.0.2.15", &g);
-            if (slirp_add_hostfwd(slirp, 0, h, hp, g, gp) != 0) fprintf(stderr, "hengevm: no forward for port %d\n", hp);
-        }
-    }
-    if (share_socket[0]) { /* 10.0.2.4:80 is the shared folder and clipboard: see share.c */
-        struct in_addr addr;
-        inet_pton(AF_INET, HV_SHARE_ADDR, &addr);
-        if (slirp_add_unix(slirp, share_socket, &addr, 80) != 0) fprintf(stderr, "hengevm: net: no route to the shared folder\n");
-    }
+    configure_slirp(slirp);
     net = n;
     n->transmit = transmit;
     pthread_t t;
-    pthread_create(&t, NULL, net_thread, NULL);
+    if (pthread_create(&t, NULL, net_thread, NULL) != 0) {
+        slirp_cleanup(slirp);
+        slirp = NULL;
+        return -1;
+    }
+    __atomic_store_n(&slirp_running, 1, __ATOMIC_RELEASE);
     return 0;
 }

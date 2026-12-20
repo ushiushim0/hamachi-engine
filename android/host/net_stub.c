@@ -12,3 +12,6 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     return -1;
 }
 void hv_net_poll(void) {}
+void hv_net_quiesce(void) {}
+void hv_net_resume(void) {}
+void hv_net_reset(void) {}

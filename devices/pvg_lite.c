@@ -915,6 +915,202 @@ static void iosfc_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     pthread_mutex_unlock(&p->mu);
 }
 
+__attribute__((weak)) void hv_pvg_metal_quiesce(HvPvgMetal *m) { (void)m; }
+
+__attribute__((weak)) int hv_pvg_metal_save(HvPvgMetal *m, uint8_t **out_buf, size_t *out_len) {
+    (void)m;
+    if (out_buf) *out_buf = NULL;
+    if (out_len) *out_len = 0;
+    return 0;
+}
+
+__attribute__((weak)) int hv_pvg_metal_load(HvPvgMetal *m, const uint8_t *buf, size_t len) {
+    (void)m;
+    (void)buf;
+    (void)len;
+    return 0;
+}
+
+void hv_pvg_lite_get_mode(uint32_t *width, uint32_t *height) {
+    if (width) *width = display_w;
+    if (height) *height = display_h;
+}
+
+HvPvgMetal *hv_pvg_lite_get_metal(HvPvgLite *p) {
+    return p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
+}
+
+void hv_pvg_lite_quiesce(HvPvgLite *p) {
+    if (!p) return;
+    pthread_mutex_lock(&p->mu);
+    do_root(p);
+    /* Bound iterations so an unresolvable cross-channel barrier cannot hang quiesce. */
+    for (int iter = 0; iter < 64; iter++) {
+        uint32_t chans = __atomic_exchange_n(&p->chan_pending, 0, __ATOMIC_ACQ_REL);
+        if (!chans) break;
+        for (uint32_t ch = 1; ch < MAX_CHANNELS; ch++) {
+            if (chans & (1u << ch)) do_channel(p, ch);
+        }
+        uint32_t remaining = __atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE);
+        if (!remaining || remaining == chans) break;
+    }
+    HvPvgMetal *metal = atomic_load_explicit(&p->metal, memory_order_acquire);
+    /* Unlock p->mu before waiting on the GPU worker so callbacks cannot deadlock. */
+    pthread_mutex_unlock(&p->mu);
+    if (metal) hv_pvg_metal_quiesce(metal);
+    pthread_mutex_lock(&p->mu);
+    if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE)) hv_gicv3_pend(p->gic, p->gfx_irq);
+    pthread_mutex_unlock(&p->mu);
+}
+
+int hv_pvg_lite_save(HvPvgLite *p, HvStateBuf *b) {
+    if (!p || !b) {
+        if (b) b->err = 1;
+        return -1;
+    }
+    pthread_mutex_lock(&p->mu);
+    os_unfair_lock_lock(&p->display_lock);
+    for (size_t i = 0; i < 0x1000 / 4; i++) hv_sbuf_u32(b, p->regs[i]);
+    for (size_t i = 0; i < 0x40 / 8; i++) hv_sbuf_u64(b, p->io_regs[i]);
+    hv_sbuf_u32(b, p->root_rp);
+    hv_sbuf_u32(b, __atomic_load_n(&p->status, __ATOMIC_ACQUIRE));
+    hv_sbuf_u32(b, __atomic_load_n(&p->disp_status, __ATOMIC_ACQUIRE));
+    hv_sbuf_u32(b, __atomic_load_n(&p->chan_pending, __ATOMIC_ACQUIRE));
+    hv_sbuf_i32(b, (int32_t)p->root_pending);
+    hv_sbuf_i32(b, (int32_t)p->iosfc_pending);
+    hv_sbuf_u64(b, __atomic_load_n(&p->display_pa, __ATOMIC_ACQUIRE));
+    hv_sbuf_u32(b, p->display_seq);
+    hv_sbuf_u64(b, p->swaps);
+    for (size_t i = 0; i < MAX_CHANNELS; i++) hv_sbuf_u32(b, p->submitted[i]);
+    for (size_t i = 0; i < MAX_CHANNELS; i++) hv_sbuf_u32(b, p->barrier_waits[i]);
+    hv_sbuf_u64(b, p->barriers);
+    hv_sbuf_u64(b, p->barrier_drains);
+    hv_sbuf_u64(b, p->barrier_retries);
+    hv_sbuf_u64(b, p->barrier_timeouts);
+    for (size_t i = 0; i < 512; i++) hv_sbuf_u32(b, __atomic_load_n(&p->task_root[i], __ATOMIC_ACQUIRE));
+    for (size_t i = 0; i < 512; i++) hv_sbuf_u64(b, __atomic_load_n(&p->task_objects[i], __ATOMIC_ACQUIRE));
+    for (size_t i = 0; i < 512; i++) hv_sbuf_u64(b, p->task_placement[i]);
+    for (size_t i = 0; i < 512; i++) {
+#ifdef __ANDROID__
+        hv_sbuf_u32(b, p->task_objects_len[i]);
+#else
+        hv_sbuf_u32(b, 0u);
+#endif
+    }
+    hv_sbuf_i32(b, (int32_t)__atomic_load_n(&p->desc_kind, __ATOMIC_ACQUIRE));
+    hv_sbuf_u32(b, __atomic_load_n(&p->stamps_pending, __ATOMIC_ACQUIRE));
+    hv_sbuf_u32(b, display_w);
+    hv_sbuf_u32(b, display_h);
+    hv_sbuf_u32(b, display_mm_w);
+    hv_sbuf_u32(b, display_mm_h);
+    os_unfair_lock_unlock(&p->display_lock);
+    pthread_mutex_unlock(&p->mu);
+    return b->err ? -1 : 0;
+}
+
+typedef struct HvPvgLiteStateTmp {
+    uint32_t regs[0x1000 / 4];
+    uint64_t io_regs[0x40 / 8];
+    uint32_t root_rp, status, disp_status, chan_pending;
+    int32_t root_pending, iosfc_pending;
+    uint64_t display_pa;
+    uint32_t display_seq;
+    uint64_t swaps;
+    uint32_t submitted[MAX_CHANNELS];
+    uint32_t barrier_waits[MAX_CHANNELS];
+    uint64_t barriers, barrier_drains, barrier_retries, barrier_timeouts;
+    uint32_t task_root[512];
+    uint64_t task_objects[512];
+    uint64_t task_placement[512];
+    uint32_t task_objects_len[512];
+    int32_t desc_kind;
+    uint32_t stamps_pending;
+    uint32_t display_w, display_h, display_mm_w, display_mm_h;
+} HvPvgLiteStateTmp;
+
+int hv_pvg_lite_load(HvPvgLite *p, HvStateReader *r, int dry_run) {
+    if (!p || !r) return -1;
+    HvPvgLiteStateTmp *s = malloc(sizeof *s);
+    if (!s) return -1;
+    for (size_t i = 0; i < 0x1000 / 4; i++) s->regs[i] = hv_sread_u32(r);
+    for (size_t i = 0; i < 0x40 / 8; i++) s->io_regs[i] = hv_sread_u64(r);
+    s->root_rp = hv_sread_u32(r);
+    s->status = hv_sread_u32(r);
+    s->disp_status = hv_sread_u32(r);
+    s->chan_pending = hv_sread_u32(r);
+    s->root_pending = hv_sread_i32(r);
+    s->iosfc_pending = hv_sread_i32(r);
+    s->display_pa = hv_sread_u64(r);
+    s->display_seq = hv_sread_u32(r);
+    s->swaps = hv_sread_u64(r);
+    for (size_t i = 0; i < MAX_CHANNELS; i++) s->submitted[i] = hv_sread_u32(r);
+    for (size_t i = 0; i < MAX_CHANNELS; i++) s->barrier_waits[i] = hv_sread_u32(r);
+    s->barriers = hv_sread_u64(r);
+    s->barrier_drains = hv_sread_u64(r);
+    s->barrier_retries = hv_sread_u64(r);
+    s->barrier_timeouts = hv_sread_u64(r);
+    for (size_t i = 0; i < 512; i++) s->task_root[i] = hv_sread_u32(r);
+    for (size_t i = 0; i < 512; i++) s->task_objects[i] = hv_sread_u64(r);
+    for (size_t i = 0; i < 512; i++) s->task_placement[i] = hv_sread_u64(r);
+    for (size_t i = 0; i < 512; i++) s->task_objects_len[i] = hv_sread_u32(r);
+    s->desc_kind = hv_sread_i32(r);
+    s->stamps_pending = hv_sread_u32(r);
+    s->display_w = hv_sread_u32(r);
+    s->display_h = hv_sread_u32(r);
+    s->display_mm_w = hv_sread_u32(r);
+    s->display_mm_h = hv_sread_u32(r);
+
+    int ok = !r->err &&
+             s->desc_kind >= (int32_t)DESC_UNKNOWN && s->desc_kind <= (int32_t)DESC_NEW &&
+             s->display_w <= 8192 && s->display_h <= 8192;
+    if (!ok || dry_run) {
+        free(s);
+        return ok ? 0 : -1;
+    }
+
+    pthread_mutex_lock(&p->mu);
+    os_unfair_lock_lock(&p->display_lock);
+    for (size_t i = 0; i < 0x1000 / 4; i++) p->regs[i] = s->regs[i];
+    for (size_t i = 0; i < 0x40 / 8; i++) p->io_regs[i] = s->io_regs[i];
+    p->root_rp = s->root_rp;
+    __atomic_store_n(&p->status, s->status, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->disp_status, s->disp_status, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->chan_pending, s->chan_pending, __ATOMIC_RELEASE);
+    p->root_pending = s->root_pending;
+    p->iosfc_pending = s->iosfc_pending;
+    __atomic_store_n(&p->display_pa, s->display_pa, __ATOMIC_RELEASE);
+    p->display_seq = s->display_seq;
+    p->swaps = s->swaps;
+    for (size_t i = 0; i < MAX_CHANNELS; i++) p->submitted[i] = s->submitted[i];
+    for (size_t i = 0; i < MAX_CHANNELS; i++) p->barrier_waits[i] = s->barrier_waits[i];
+    p->barriers = s->barriers;
+    p->barrier_drains = s->barrier_drains;
+    p->barrier_retries = s->barrier_retries;
+    p->barrier_timeouts = s->barrier_timeouts;
+    for (size_t i = 0; i < 512; i++) __atomic_store_n(&p->task_root[i], s->task_root[i], __ATOMIC_RELEASE);
+    for (size_t i = 0; i < 512; i++) __atomic_store_n(&p->task_objects[i], s->task_objects[i], __ATOMIC_RELEASE);
+    for (size_t i = 0; i < 512; i++) p->task_placement[i] = s->task_placement[i];
+#ifdef __ANDROID__
+    for (size_t i = 0; i < 512; i++) p->task_objects_len[i] = s->task_objects_len[i];
+#endif
+    __atomic_store_n(&p->desc_kind, (int)s->desc_kind, __ATOMIC_RELEASE);
+    __atomic_store_n(&p->stamps_pending, s->stamps_pending, __ATOMIC_RELEASE);
+    display_w = s->display_w;
+    display_h = s->display_h;
+    display_mm_w = s->display_mm_w;
+    display_mm_h = s->display_mm_h;
+    p->draining = 0;
+    memset(p->obj_seen, 0, sizeof p->obj_seen);
+    memset(p->counts, 0, sizeof p->counts);
+    p->execs = 0;
+    p->bad = 0;
+    p->last_tally = 0;
+    os_unfair_lock_unlock(&p->display_lock);
+    pthread_mutex_unlock(&p->mu);
+    free(s);
+    return 0;
+}
+
 HvPvgLite *hv_pvg_lite_create(HvMachine *m, HvGic *gic, uint64_t gfx_pa, uint64_t iosfc_pa, int gfx_irq, int iosfc_irq) {
     HvPvgLite *p = calloc(1, sizeof *p);
     pthread_mutex_init(&p->mu, NULL);

@@ -317,3 +317,62 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
     hv_pcie_attach(bus, &v->pci);
     return b;
 }
+
+void hv_virtio_blk_quiesce(HvVirtioBlk *b) {
+    if (!b) return;
+    for (;;) {
+        pthread_mutex_lock(&b->mu);
+        while (b->completed != b->submitted || b->inflight != 0)
+            pthread_cond_wait(&b->done_cv, &b->mu);
+        pthread_mutex_unlock(&b->mu);
+        hv_dev_lock(b->vio.m);
+        hv_virtio_blk_poll(b);
+        int idle = (b->submitted == b->published);
+        hv_dev_unlock(b->vio.m);
+        /* poll->notify may have queued more requests; loop until fully drained. */
+        if (idle) break;
+    }
+    if (b->disk) hv_disk_flush(b->disk);
+}
+
+int hv_virtio_blk_save(HvVirtioBlk *b, HvStateBuf *buf) {
+    if (!b || !buf) return -1;
+    pthread_mutex_lock(&b->mu);
+    int idle = (b->completed == b->submitted && b->inflight == 0 && b->published == b->submitted);
+    pthread_mutex_unlock(&b->mu);
+    if (!idle) return -1;
+    if (hv_virtio_save(&b->vio, buf) != 0) return -1;
+    hv_sbuf_u64(buf, b->requests);
+    hv_sbuf_u64(buf, __atomic_load_n(&b->errors, __ATOMIC_RELAXED));
+    return buf->err ? -1 : 0;
+}
+
+int hv_virtio_blk_load(HvVirtioBlk *b, HvStateReader *r, int dry_run) {
+    if (!b || !r) return -1;
+    HvStateReader vio_r = *r;
+    if (hv_virtio_load(&b->vio, r, 1) != 0) return -1;
+    uint64_t requests = hv_sread_u64(r);
+    uint64_t errors = hv_sread_u64(r);
+    if (r->err) return -1;
+    if (!dry_run) {
+        pthread_mutex_lock(&b->mu);
+        int idle = (b->completed == b->submitted && b->inflight == 0);
+        pthread_mutex_unlock(&b->mu);
+        if (!idle) return -1;
+        if (hv_virtio_load(&b->vio, &vio_r, 0) != 0) return -1;
+        b->requests = requests;
+        __atomic_store_n(&b->errors, errors, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&b->mu);
+        b->submitted = 0;
+        b->completed = 0;
+        b->claimed = 0;
+        b->published = 0;
+        b->inflight = 0;
+        b->winflight = 0;
+        b->fence = 0;
+        b->wfence = 0;
+        if (b->ring) memset(b->ring, 0, (size_t)HV_VBLK_RING * sizeof *b->ring);
+        pthread_mutex_unlock(&b->mu);
+    }
+    return 0;
+}

@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include "pcie.h"
+#include "state_io.h"
 
 /* An xHCI USB host controller (xHCI 1.0, 32-byte contexts, INTx) with a USB HID
    boot keyboard on port 1: what Virtualization.framework gives a macOS guest as its
@@ -88,5 +89,8 @@ void hv_xhci_touch(HvXhci *x, const HvTouchPoint *pts, int count, uint16_t scan_
 void hv_xhci_set_touch_size_mm(HvXhci *x, uint16_t w_mm, uint16_t h_mm);
 /* CPU thread: hand waiting reports to the guest. */
 void hv_xhci_poll(HvXhci *x);
+/* Snapshot save/load (returns 0 on success, -1 on error). */
+int hv_xhci_save(HvXhci *x, HvStateBuf *b);
+int hv_xhci_load(HvXhci *x, HvStateReader *r, int dry_run);
 
 #endif

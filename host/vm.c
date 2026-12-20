@@ -27,6 +27,7 @@
 #include "audio_mac.h"
 #include "dispatch.h"
 #include "net_slirp.h"
+#include "state.h"
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS]; /* the board takes them as an array */
@@ -384,12 +385,50 @@ static void *cpu0_thread(void *unused) {
     return NULL;
 }
 
+/* HV_STATE=<file>: the machine can be saved there ("knob HV_STATE_SAVE=1", from the app's debug intent) and, with
+   HV_STATE_LOAD=1, starts from it. Testing only so far: the GPU's side is not in it. */
+static double secs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static void *state_save_thread(void *unused) {
+    (void)unused;
+    double t = secs();
+    int r = hv_state_save(&board, getenv("HV_STATE"));
+    fprintf(stderr, "hengevm: state: save %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
+    return NULL;
+}
+
+static int state_command(const char *name, int value) {
+    if (strcmp(name, "HV_STATE_SAVE")) return 0;
+    pthread_t t;
+    if (value && pthread_create(&t, NULL, state_save_thread, NULL) == 0) pthread_detach(t);
+    return 1;
+}
+
+static void state_setup(void) {
+    const char *path = getenv("HV_STATE"), *load = getenv("HV_STATE_LOAD");
+    if (!path || !*path) return;
+    hv_knob_other = state_command;
+    if (!load || !atoi(load)) return;
+    double t = secs();
+    int r = hv_state_load(&board, path);
+    fprintf(stderr, "hengevm: state: load %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
+    if (r != 0 && access(path, F_OK) != 0) { /* past the point where the state is used up: this machine is half of each */
+        fprintf(stderr, "hengevm: state: broken off half way, stopping\n");
+        _exit(3);
+    }
+}
+
 void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     exit_cb = on_exit;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_t t;
+    state_setup();
 #ifdef __ANDROID__
     hv_adpf_start();
     /* HV_BALLOON_AUTO: the balloon (HV_BALLOON) follows the phone's free memory */

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "virtio.h"
+#include "state_io.h"
 
 /* Apple's virtio USB device-mode controller (PCI 0x106b:0x1a01), the port a
    virtual Mac uses to show up as a USB device (DFU, recovery, restore) to the
@@ -80,5 +81,8 @@ void hv_vusb_flush(HvVirtioUsb *d);
 void hv_vusb_set_online(HvVirtioUsb *d, int on);
 int hv_vusb_take_request(HvVirtioUsb *d, HvVusbMsg *m);
 void hv_vusb_put_response(HvVirtioUsb *d, uint8_t type, uint8_t ep, const void *data, uint32_t len);
+/* Snapshot save/load (returns 0 on success, -1 on error). */
+int hv_virtio_usb_save(HvVirtioUsb *d, HvStateBuf *b);
+int hv_virtio_usb_load(HvVirtioUsb *d, HvStateReader *r, int dry_run);
 
 #endif

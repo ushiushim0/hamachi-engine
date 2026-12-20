@@ -59,3 +59,25 @@ HvPl031 *hv_pl031_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     hv_machine_add_mmio(m, pa, 0x1000, r, pl031_read, pl031_write, "pl031");
     return r;
 }
+
+int hv_pl031_save(const HvPl031 *r, HvStateBuf *b) {
+    hv_sbuf_i64(b, r->offset);
+    hv_sbuf_u32(b, r->mr);
+    hv_sbuf_u32(b, r->imsc);
+    hv_sbuf_u32(b, r->ris);
+    return b->err ? -1 : 0;
+}
+
+int hv_pl031_load(HvPl031 *r, HvStateReader *rd, int dry_run) {
+    int64_t offset = hv_sread_i64(rd);
+    uint32_t mr = hv_sread_u32(rd);
+    uint32_t imsc = hv_sread_u32(rd);
+    uint32_t ris = hv_sread_u32(rd);
+    if (rd->err || (imsc & ~1u) || (ris & ~1u)) return -1;
+    if (dry_run) return 0;
+    r->offset = offset;
+    r->mr = mr;
+    r->imsc = imsc;
+    r->ris = ris;
+    return 0;
+}

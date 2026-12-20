@@ -127,6 +127,7 @@ static uint64_t bar_read(HvPciDev *d, int bar, uint64_t off, unsigned size) {
         uint64_t r = 0;
         uint32_t o = (uint32_t)(off - DEVICE);
         if (o < v->config_len) memcpy(&r, v->config + o, size > v->config_len - o ? v->config_len - o : size);
+        if (v->config_read) v->config_read(v, o, size);
         if (cfg_logging()) /* debugging: which device config fields the driver reads */
             fprintf(stderr, "virtio %04x:%04x config read +%u (%u) = %llx\n", v->pci.config[0] | v->pci.config[1] << 8,
                     v->pci.config[2] | v->pci.config[3] << 8, o, size, (unsigned long long)r);
@@ -298,4 +299,136 @@ uint32_t hv_virtq_writable(const HvVirtqElem *e) {
     for (int s = 0; s < e->nseg; s++)
         if (e->seg[s].write) n += e->seg[s].len;
     return n;
+}
+
+int hv_virtq_elem_save(const HvVirtqElem *e, HvStateBuf *b) {
+    if (!e || !b) return -1;
+    if (e->nseg < 0 || e->nseg > HV_VIRTQ_MAX_SEGS) return -1;
+    if (e->head >= HV_VIRTQ_MAX_SIZE) return -1;
+    hv_sbuf_u16(b, e->head);
+    hv_sbuf_i32(b, (int32_t)e->nseg);
+    for (int i = 0; i < e->nseg; i++) {
+        hv_sbuf_u64(b, e->seg[i].addr);
+        hv_sbuf_u32(b, e->seg[i].len);
+        hv_sbuf_i32(b, (int32_t)e->seg[i].write);
+    }
+    return b->err ? -1 : 0;
+}
+
+int hv_virtq_elem_load(HvVirtqElem *e, HvStateReader *r, int dry_run) {
+    if (!e || !r) return -1;
+    uint16_t head = hv_sread_u16(r);
+    int32_t nseg = hv_sread_i32(r);
+    if (r->err) return -1;
+    if (head >= HV_VIRTQ_MAX_SIZE) return -1;
+    if (nseg < 0 || nseg > HV_VIRTQ_MAX_SEGS) return -1;
+    HvVirtqSeg segs[HV_VIRTQ_MAX_SEGS];
+    for (int i = 0; i < nseg; i++) {
+        segs[i].addr = hv_sread_u64(r);
+        segs[i].len = hv_sread_u32(r);
+        int32_t write = hv_sread_i32(r);
+        if (r->err || (write != 0 && write != 1)) return -1;
+        segs[i].write = write;
+    }
+    if (r->err) return -1;
+    if (!dry_run) {
+        e->head = head;
+        e->nseg = nseg;
+        for (int i = 0; i < nseg; i++) e->seg[i] = segs[i];
+        if (nseg < HV_VIRTQ_MAX_SEGS)
+            memset(&e->seg[nseg], 0, (size_t)(HV_VIRTQ_MAX_SEGS - nseg) * sizeof e->seg[0]);
+    }
+    return 0;
+}
+
+int hv_virtio_save(const HvVirtio *v, HvStateBuf *b) {
+    if (!v || !b) return -1;
+    if (v->nq > HV_VIRTQ_MAX || v->config_len > sizeof v->config) return -1;
+    if (hv_pci_dev_save(&v->pci, b) != 0) return -1;
+    hv_sbuf_u64(b, v->features);
+    hv_sbuf_u64(b, v->driver_features);
+    hv_sbuf_u32(b, v->dfsel);
+    hv_sbuf_u32(b, v->gfsel);
+    hv_sbuf_u8(b, v->status);
+    hv_sbuf_u8(b, v->isr);
+    hv_sbuf_u8(b, v->config_gen);
+    hv_sbuf_u16(b, v->qsel);
+    hv_sbuf_u16(b, v->nq);
+    for (uint16_t i = 0; i < v->nq; i++) {
+        const HvVirtq *q = &v->q[i];
+        hv_sbuf_u16(b, q->size);
+        hv_sbuf_u16(b, q->enabled);
+        hv_sbuf_u16(b, q->last_avail);
+        hv_sbuf_u64(b, q->desc);
+        hv_sbuf_u64(b, q->avail);
+        hv_sbuf_u64(b, q->used);
+        hv_sbuf_bytes(b, q->out, HV_VIRTQ_MAX_SIZE);
+    }
+    hv_sbuf_u32(b, v->config_len);
+    hv_sbuf_bytes(b, v->config, v->config_len);
+    return b->err ? -1 : 0;
+}
+
+int hv_virtio_load(HvVirtio *v, HvStateReader *r, int dry_run) {
+    if (!v || !r) return -1;
+    /* Validate PCI state first without mutating so any later failure leaves v untouched. */
+    HvStateReader pci_r = *r;
+    if (hv_pci_dev_load(&v->pci, r, 1) != 0) return -1;
+    uint64_t features = hv_sread_u64(r);
+    uint64_t driver_features = hv_sread_u64(r);
+    uint32_t dfsel = hv_sread_u32(r);
+    uint32_t gfsel = hv_sread_u32(r);
+    uint8_t status = hv_sread_u8(r);
+    uint8_t isr = hv_sread_u8(r);
+    uint8_t config_gen = hv_sread_u8(r);
+    uint16_t qsel = hv_sread_u16(r);
+    uint16_t nq = hv_sread_u16(r);
+    if (r->err) return -1;
+    if (features != v->features) return -1;
+    if ((driver_features & ~v->features) != 0) return -1;
+    if (nq != v->nq || nq > HV_VIRTQ_MAX) return -1;
+    HvVirtq qs[HV_VIRTQ_MAX];
+    for (uint16_t i = 0; i < nq; i++) {
+        qs[i].size = hv_sread_u16(r);
+        qs[i].enabled = hv_sread_u16(r);
+        qs[i].last_avail = hv_sread_u16(r);
+        qs[i].desc = hv_sread_u64(r);
+        qs[i].avail = hv_sread_u64(r);
+        qs[i].used = hv_sread_u64(r);
+        hv_sread_bytes(r, qs[i].out, HV_VIRTQ_MAX_SIZE);
+        if (r->err) return -1;
+        if (qs[i].size > HV_VIRTQ_MAX_SIZE) return -1;
+        if (qs[i].enabled > 1) return -1;
+        for (int j = 0; j < HV_VIRTQ_MAX_SIZE; j++)
+            if (qs[i].out[j] > 1) return -1;
+    }
+    uint32_t config_len = hv_sread_u32(r);
+    if (r->err || config_len > sizeof v->config) return -1;
+    uint8_t config[256];
+    hv_sread_bytes(r, config, config_len);
+    if (r->err) return -1;
+    if (!dry_run) {
+        if (hv_pci_dev_load(&v->pci, &pci_r, 0) != 0) return -1;
+        v->driver_features = driver_features;
+        v->dfsel = dfsel;
+        v->gfsel = gfsel;
+        v->status = status;
+        v->isr = isr;
+        v->config_gen = config_gen;
+        v->qsel = qsel;
+        for (uint16_t i = 0; i < nq; i++) {
+            v->q[i].size = qs[i].size;
+            v->q[i].enabled = qs[i].enabled;
+            v->q[i].last_avail = qs[i].last_avail;
+            v->q[i].desc = qs[i].desc;
+            v->q[i].avail = qs[i].avail;
+            v->q[i].used = qs[i].used;
+            memcpy(v->q[i].out, qs[i].out, HV_VIRTQ_MAX_SIZE);
+        }
+        v->config_len = config_len;
+        if (config_len) memcpy(v->config, config, config_len);
+        if (config_len < sizeof v->config)
+            memset(v->config + config_len, 0, sizeof v->config - config_len);
+    }
+    return 0;
 }

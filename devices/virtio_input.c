@@ -149,3 +149,67 @@ HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind) {
     hv_pcie_attach(bus, &v->pci);
     return d;
 }
+
+int hv_virtio_input_save(HvVirtioInput *d, HvStateBuf *b) {
+    if (!d || !b) return -1;
+    pthread_mutex_lock(&d->mu);
+    uint32_t count = d->tail - d->head;
+    if (count > HV_VINPUT_RING || hv_virtio_save(&d->vio, b) != 0) {
+        if (count > HV_VINPUT_RING) b->err = 1;
+        pthread_mutex_unlock(&d->mu);
+        return -1;
+    }
+    hv_sbuf_i32(b, d->kind);
+    hv_sbuf_u32(b, count);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t slot = (d->head + i) % HV_VINPUT_RING;
+        hv_sbuf_u16(b, d->ring[slot].type);
+        hv_sbuf_u16(b, d->ring[slot].code);
+        hv_sbuf_u32(b, d->ring[slot].value);
+    }
+    hv_sbuf_u64(b, d->delivered);
+    hv_sbuf_u64(b, d->dropped);
+    int err = b->err;
+    pthread_mutex_unlock(&d->mu);
+    return err ? -1 : 0;
+}
+
+int hv_virtio_input_load(HvVirtioInput *d, HvStateReader *r, int dry_run) {
+    if (!d || !r) return -1;
+    size_t vio_pos = r->pos;
+    if (hv_virtio_load(&d->vio, r, 1) != 0) return -1;
+    int32_t kind = hv_sread_i32(r);
+    uint32_t count = hv_sread_u32(r);
+    if (r->err || kind != d->kind || count > HV_VINPUT_RING) {
+        r->err = 1;
+        return -1;
+    }
+    size_t ev_pos = r->pos;
+    if (hv_sread_bytes(r, NULL, (size_t)count * 8u) != 0) return -1;
+    uint64_t delivered = hv_sread_u64(r);
+    uint64_t dropped = hv_sread_u64(r);
+    if (r->err) return -1;
+    if (dry_run) return 0;
+
+    pthread_mutex_lock(&d->mu);
+    HvStateReader vr = *r;
+    vr.pos = vio_pos;
+    if (hv_virtio_load(&d->vio, &vr, 0) != 0) {
+        pthread_mutex_unlock(&d->mu);
+        return -1;
+    }
+    memset(d->ring, 0, sizeof d->ring);
+    HvStateReader er = *r;
+    er.pos = ev_pos;
+    for (uint32_t i = 0; i < count; i++) {
+        d->ring[i].type = hv_sread_u16(&er);
+        d->ring[i].code = hv_sread_u16(&er);
+        d->ring[i].value = hv_sread_u32(&er);
+    }
+    d->head = 0;
+    d->tail = count;
+    d->delivered = delivered;
+    d->dropped = dropped;
+    pthread_mutex_unlock(&d->mu);
+    return 0;
+}

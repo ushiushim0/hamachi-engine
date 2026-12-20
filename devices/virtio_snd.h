@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 
 #include "virtio.h"
+#include "state_io.h"
 
 /* virtio-snd (virtio 1.2, section 5.14) with one output stream (0) and one
    capture/microphone stream (1): what Virtualization.framework's
@@ -71,5 +72,11 @@ void hv_virtio_snd_poll(HvVirtioSnd *d);
 uint32_t hv_virtio_snd_pull(HvVirtioSnd *d, void *buf, uint32_t len);
 /* Capture backend thread: push `len` bytes of recorded PCM into `rx_ring`. Returns bytes stored. */
 uint32_t hv_virtio_snd_push_rx(HvVirtioSnd *d, const void *buf, uint32_t len);
+/* Quiesce/resume host audio backends around snapshot save/restore. */
+void hv_virtio_snd_quiesce(HvVirtioSnd *d);
+void hv_virtio_snd_resume(HvVirtioSnd *d);
+/* Snapshot save/load (returns 0 on success, -1 on error). */
+int hv_virtio_snd_save(HvVirtioSnd *d, HvStateBuf *b);
+int hv_virtio_snd_load(HvVirtioSnd *d, HvStateReader *r, int dry_run);
 
 #endif

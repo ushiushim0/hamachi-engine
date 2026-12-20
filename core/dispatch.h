@@ -23,4 +23,9 @@ void hv_fp_leave(HvCpu *cpu);
 
 void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what);
 
+/* Snapshot/restore quiesce and reset helpers. */
+int hv_machine_pause(HvMachine *m);
+void hv_machine_resume(HvMachine *m);
+void hv_machine_reset_after_load(HvMachine *m);
+
 #endif

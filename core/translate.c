@@ -1819,6 +1819,12 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     put(e, LDR_X(6, 6, 0));
     put(e, ADD_LSL(r, r, 6, 0));
     }
+    if (__atomic_load_n(&hv_counter_has_offset, __ATOMIC_ACQUIRE)) {
+        int tmp = (r == 6) ? 7 : 6;
+        put_lit(e, tmp, (uint64_t)(uintptr_t)&hv_counter_offset);
+        put(e, LDR_X(tmp, tmp, 0));
+        put(e, ADD_LSL(r, r, tmp, 0));
+    }
     if (r != rt) put(e, STR_X(r, 28, slot_of(rt)));
     if (el0) e->ool[slow].join = e->n;
     return 1;

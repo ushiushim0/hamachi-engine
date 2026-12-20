@@ -42,6 +42,7 @@ DEV = $(B)/devices/pvg_lite.o $(B)/devices/gicv3.o $(B)/devices/timer.o $(B)/dev
       $(B)/devices/cfg.o $(B)/devices/bdif.o $(B)/devices/pcie.o $(B)/devices/virtio.o $(B)/devices/virtio_blk.o \
       $(B)/devices/virtio_net.o $(B)/devices/virtio_input.o $(B)/devices/virtio_snd.o $(B)/devices/virtio_usb.o \
       $(B)/devices/virtio_balloon.o $(B)/devices/xhci.o $(B)/devices/vmapple.o $(B)/devices/aes.o $(B)/devices/pl061.o \
+      $(B)/host/state.o \
       $(B)/android/host/pvg_capture.o $(B)/android/host/debug.o
 VM = $(B)/host/vm.o $(B)/host/usb_host.o $(B)/android/host/audio_android.o $(B)/android/host/adpf.o $(B)/android/host/balloon_auto.o $(B)/android/host/diag.o
 # The guest's network: NET=1 (the default) is user-mode NAT through libslirp (host/net_slirp.c, as on
@@ -73,7 +74,7 @@ GPU_LIBS =
 endif
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_emulate $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_xhci
+        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_xhci $(B)/test_state
 
 all: $(TESTS) $(B)/hengevm
 
@@ -206,6 +207,8 @@ $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_devices: tests/test_devices.c $(B)/gen/devices_programs.o $(B)/gen/harness.o $(ENGINE) $(DEV) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) $^ $(LIBS) -o $@
+$(B)/test_state: tests/test_state.c $(ENGINE) $(filter-out $(B)/android/host/debug.o,$(DEV)) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_xhci: tests/test_xhci.c devices/xhci.c $(COMPAT)
 	$(CC) $(CFLAGS) $(LDFLAGS) tests/test_xhci.c $(COMPAT) $(LIBS) -o $@
 $(B)/test_%: tests/test_%.c $(B)/gen/%_programs.o $(B)/gen/harness.o $(ENGINE)

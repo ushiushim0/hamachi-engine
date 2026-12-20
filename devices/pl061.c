@@ -99,3 +99,48 @@ HvPl061 *hv_pl061_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid) {
     hv_machine_add_mmio(m, pa, 0x1000, g, pl061_read, pl061_write, "pl061");
     return g;
 }
+
+int hv_pl061_save(HvPl061 *g, HvStateBuf *b) {
+    pthread_mutex_lock(&g->mu);
+    hv_sbuf_u8(b, g->data);
+    hv_sbuf_u8(b, g->dir);
+    hv_sbuf_u8(b, g->isense);
+    hv_sbuf_u8(b, g->ibe);
+    hv_sbuf_u8(b, g->iev);
+    hv_sbuf_u8(b, g->im);
+    hv_sbuf_u8(b, g->istate);
+    hv_sbuf_u8(b, g->afsel);
+    hv_sbuf_u8(b, g->input);
+    hv_sbuf_u8(b, g->old_in);
+    int err = b->err;
+    pthread_mutex_unlock(&g->mu);
+    return err ? -1 : 0;
+}
+
+int hv_pl061_load(HvPl061 *g, HvStateReader *r, int dry_run) {
+    uint8_t data = hv_sread_u8(r);
+    uint8_t dir = hv_sread_u8(r);
+    uint8_t isense = hv_sread_u8(r);
+    uint8_t ibe = hv_sread_u8(r);
+    uint8_t iev = hv_sread_u8(r);
+    uint8_t im = hv_sread_u8(r);
+    uint8_t istate = hv_sread_u8(r);
+    uint8_t afsel = hv_sread_u8(r);
+    uint8_t input = hv_sread_u8(r);
+    uint8_t old_in = hv_sread_u8(r);
+    if (r->err) return -1;
+    if (dry_run) return 0;
+    pthread_mutex_lock(&g->mu);
+    g->data = data;
+    g->dir = dir;
+    g->isense = isense;
+    g->ibe = ibe;
+    g->iev = iev;
+    g->im = im;
+    g->istate = istate;
+    g->afsel = afsel;
+    g->input = input;
+    g->old_in = old_in;
+    pthread_mutex_unlock(&g->mu);
+    return 0;
+}

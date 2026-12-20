@@ -125,3 +125,62 @@ uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p) {
     hv_machine_add_ram(m, pa + CFG_SIZE, CFG_WINDOW - CFG_SIZE, mem + CFG_SIZE, 0);
     return mem;
 }
+
+#define CFG_PAGE_SIZE 4096u
+#define CFG_PAGES (CFG_WINDOW / CFG_PAGE_SIZE)
+
+static int cfg_page_nonzero(const uint8_t *p) {
+    for (size_t i = 0; i < CFG_PAGE_SIZE; i++)
+        if (p[i]) return 1;
+    return 0;
+}
+
+int hv_cfg_save(const uint8_t *cfg_mem, HvStateBuf *b) {
+    if (!cfg_mem) {
+        b->err = 1;
+        return -1;
+    }
+    hv_sbuf_u64(b, rng_state);
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < CFG_PAGES; i++)
+        if (cfg_page_nonzero(cfg_mem + (size_t)i * CFG_PAGE_SIZE)) count++;
+    hv_sbuf_u32(b, count);
+    for (uint32_t i = 0; i < CFG_PAGES; i++) {
+        const uint8_t *pg = cfg_mem + (size_t)i * CFG_PAGE_SIZE;
+        if (!cfg_page_nonzero(pg)) continue;
+        hv_sbuf_u32(b, i);
+        hv_sbuf_bytes(b, pg, CFG_PAGE_SIZE);
+    }
+    return b->err ? -1 : 0;
+}
+
+int hv_cfg_load(uint8_t *cfg_mem, HvStateReader *r, int dry_run) {
+    if (!dry_run && !cfg_mem) return -1;
+    size_t start = r->pos;
+    (void)hv_sread_u64(r);
+    uint32_t count = hv_sread_u32(r);
+    if (r->err || count > CFG_PAGES) return -1;
+    int have_prev = 0;
+    uint32_t prev = 0;
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t pg = hv_sread_u32(r);
+        if (r->err || pg >= CFG_PAGES || (have_prev && pg <= prev)) return -1;
+        if (hv_sread_bytes(r, NULL, CFG_PAGE_SIZE) != 0) return -1;
+        prev = pg;
+        have_prev = 1;
+    }
+    if (r->err) return -1;
+    if (dry_run) return 0;
+
+    /* Rewind after full validation so cfg_mem and rng_state change atomically. */
+    r->pos = start;
+    uint64_t rs = hv_sread_u64(r);
+    count = hv_sread_u32(r);
+    rng_state = rs;
+    memset(cfg_mem, 0, CFG_WINDOW);
+    for (uint32_t k = 0; k < count; k++) {
+        uint32_t pg = hv_sread_u32(r);
+        hv_sread_bytes(r, cfg_mem + (size_t)pg * CFG_PAGE_SIZE, CFG_PAGE_SIZE);
+    }
+    return r->err ? -1 : 0;
+}

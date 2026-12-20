@@ -485,3 +485,269 @@ HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus) {
     hv_pcie_attach(bus, &v->pci);
     return d;
 }
+
+void hv_virtio_snd_quiesce(HvVirtioSnd *d) {
+    if (!d) return;
+    if (d->backend_active && d->backend.stop) {
+        d->backend.stop(d->backend.opaque);
+        d->backend_active = 0;
+    }
+    if (d->rx_backend_active && d->backend.rx_stop) {
+        d->backend.rx_stop(d->backend.opaque);
+        d->rx_backend_active = 0;
+    }
+}
+
+void hv_virtio_snd_resume(HvVirtioSnd *d) {
+    if (!d) return;
+    if (d->running) {
+        d->clock_start_ns = now_ns();
+        d->clock_start_consumed = atomic_load(&d->consumed);
+        if (!d->backend_active && d->backend.start &&
+            d->backend.start(d->backend.opaque, d->channels, d->format, d->rate_hz) == 0) {
+            d->backend_active = 1;
+        }
+    }
+    if (d->rx_running) {
+        d->rx_clock_start_ns = now_ns();
+        d->rx_clock_start_bytes = atomic_load(&d->rx_written);
+        if (!d->rx_backend_active && d->backend.rx_start &&
+            d->backend.rx_start(d->backend.opaque, d->rx_channels, d->rx_format, d->rx_rate_hz) == 0) {
+            d->rx_backend_active = 1;
+        }
+    }
+}
+
+int hv_virtio_snd_save(HvVirtioSnd *d, HvStateBuf *b) {
+    if (!d || !b) return -1;
+    uint64_t written = atomic_load(&d->written);
+    uint64_t consumed = atomic_load(&d->consumed);
+    uint32_t pcount = d->ptail - d->phead;
+    if (written < consumed || written - consumed > HV_VSND_RING ||
+        (written > consumed && !d->ring) ||
+        pcount > HV_VSND_PENDING || d->pcopy - d->phead > pcount) {
+        b->err = 1;
+        return -1;
+    }
+    uint64_t rx_written = atomic_load(&d->rx_written);
+    uint64_t rx_consumed = atomic_load(&d->rx_consumed);
+    uint32_t rx_pcount = d->rx_ptail - d->rx_phead;
+    if (rx_written < rx_consumed || rx_written - rx_consumed > HV_VSND_RING ||
+        (rx_written > rx_consumed && !d->rx_ring) ||
+        rx_pcount > HV_VSND_PENDING) {
+        b->err = 1;
+        return -1;
+    }
+    if (hv_virtio_save(&d->vio, b) != 0) return -1;
+
+    /* Output stream (stream 0) */
+    hv_sbuf_u32(b, (uint32_t)d->channels);
+    hv_sbuf_u32(b, (uint32_t)d->format);
+    hv_sbuf_u32(b, (uint32_t)d->rate);
+    hv_sbuf_u32(b, (uint32_t)d->frame_bytes);
+    hv_sbuf_u32(b, (uint32_t)d->rate_hz);
+    hv_sbuf_u32(b, d->buffer_bytes);
+    hv_sbuf_u32(b, d->period_bytes);
+    hv_sbuf_i32(b, d->prepared);
+    hv_sbuf_i32(b, d->running);
+    hv_sbuf_u64(b, written);
+    hv_sbuf_u64(b, consumed);
+    hv_sbuf_u32(b, d->phead);
+    hv_sbuf_u32(b, d->pcopy);
+    hv_sbuf_u32(b, d->ptail);
+    for (uint32_t i = 0; i < pcount; i++) {
+        uint32_t slot = (d->phead + i) % HV_VSND_PENDING;
+        if (hv_virtq_elem_save(&d->pending[slot], b) != 0) return -1;
+        hv_sbuf_u64(b, d->pending_end[slot]);
+    }
+    uint32_t ring_len = (uint32_t)(written - consumed);
+    if (ring_len) {
+        uint32_t at = (uint32_t)(consumed % HV_VSND_RING);
+        uint32_t first = ring_len < HV_VSND_RING - at ? ring_len : HV_VSND_RING - at;
+        hv_sbuf_bytes(b, d->ring + at, first);
+        if (ring_len > first) hv_sbuf_bytes(b, d->ring, ring_len - first);
+    }
+    hv_sbuf_u64(b, d->underruns);
+    hv_sbuf_u64(b, d->xfers);
+
+    /* Capture stream (stream 1) */
+    hv_sbuf_u32(b, (uint32_t)d->rx_channels);
+    hv_sbuf_u32(b, (uint32_t)d->rx_format);
+    hv_sbuf_u32(b, (uint32_t)d->rx_rate);
+    hv_sbuf_u32(b, (uint32_t)d->rx_frame_bytes);
+    hv_sbuf_u32(b, (uint32_t)d->rx_rate_hz);
+    hv_sbuf_u32(b, d->rx_buffer_bytes);
+    hv_sbuf_u32(b, d->rx_period_bytes);
+    hv_sbuf_i32(b, d->rx_prepared);
+    hv_sbuf_i32(b, d->rx_running);
+    hv_sbuf_u64(b, rx_written);
+    hv_sbuf_u64(b, rx_consumed);
+    hv_sbuf_u32(b, d->rx_phead);
+    hv_sbuf_u32(b, d->rx_ptail);
+    for (uint32_t i = 0; i < rx_pcount; i++) {
+        uint32_t slot = (d->rx_phead + i) % HV_VSND_PENDING;
+        if (hv_virtq_elem_save(&d->rx_pending[slot], b) != 0) return -1;
+    }
+    uint32_t rx_ring_len = (uint32_t)(rx_written - rx_consumed);
+    if (rx_ring_len) {
+        uint32_t at = (uint32_t)(rx_consumed % HV_VSND_RING);
+        uint32_t first = rx_ring_len < HV_VSND_RING - at ? rx_ring_len : HV_VSND_RING - at;
+        hv_sbuf_bytes(b, d->rx_ring + at, first);
+        if (rx_ring_len > first) hv_sbuf_bytes(b, d->rx_ring, rx_ring_len - first);
+    }
+    hv_sbuf_u64(b, d->rx_overruns);
+    hv_sbuf_u64(b, d->rx_xfers);
+    return b->err ? -1 : 0;
+}
+
+int hv_virtio_snd_load(HvVirtioSnd *d, HvStateReader *r, int dry_run) {
+    if (!d || !r) return -1;
+    /* Validate everything before touching d, so even dry_run == 0 is atomic. */
+    size_t vio_pos = r->pos;
+    if (hv_virtio_load(&d->vio, r, 1) != 0) return -1;
+
+    uint32_t channels = hv_sread_u32(r);
+    uint32_t format = hv_sread_u32(r);
+    uint32_t rate = hv_sread_u32(r);
+    uint32_t frame_bytes = hv_sread_u32(r);
+    uint32_t rate_hz = hv_sread_u32(r);
+    uint32_t buffer_bytes = hv_sread_u32(r);
+    uint32_t period_bytes = hv_sread_u32(r);
+    int32_t prepared = hv_sread_i32(r);
+    int32_t running = hv_sread_i32(r);
+    uint64_t written = hv_sread_u64(r);
+    uint64_t consumed = hv_sread_u64(r);
+    uint32_t phead = hv_sread_u32(r);
+    uint32_t pcopy = hv_sread_u32(r);
+    uint32_t ptail = hv_sread_u32(r);
+    uint32_t pcount = ptail - phead;
+    if (r->err || channels > 2 || (prepared != 0 && prepared != 1) ||
+        (running != 0 && running != 1) ||
+        written < consumed || written - consumed > HV_VSND_RING ||
+        (written > consumed && !d->ring) ||
+        pcount > HV_VSND_PENDING || pcopy - phead > pcount) {
+        r->err = 1;
+        return -1;
+    }
+    size_t pend_pos = r->pos;
+    HvVirtqElem tmp;
+    for (uint32_t i = 0; i < pcount; i++) {
+        if (hv_virtq_elem_load(&tmp, r, 1) != 0) return -1;
+        (void)hv_sread_u64(r);
+        if (r->err) return -1;
+    }
+    uint32_t ring_len = (uint32_t)(written - consumed);
+    size_t ring_pos = r->pos;
+    if (hv_sread_bytes(r, NULL, ring_len) != 0) return -1;
+    uint64_t underruns = hv_sread_u64(r);
+    uint64_t xfers = hv_sread_u64(r);
+
+    uint32_t rx_channels = hv_sread_u32(r);
+    uint32_t rx_format = hv_sread_u32(r);
+    uint32_t rx_rate = hv_sread_u32(r);
+    uint32_t rx_frame_bytes = hv_sread_u32(r);
+    uint32_t rx_rate_hz = hv_sread_u32(r);
+    uint32_t rx_buffer_bytes = hv_sread_u32(r);
+    uint32_t rx_period_bytes = hv_sread_u32(r);
+    int32_t rx_prepared = hv_sread_i32(r);
+    int32_t rx_running = hv_sread_i32(r);
+    uint64_t rx_written = hv_sread_u64(r);
+    uint64_t rx_consumed = hv_sread_u64(r);
+    uint32_t rx_phead = hv_sread_u32(r);
+    uint32_t rx_ptail = hv_sread_u32(r);
+    uint32_t rx_pcount = rx_ptail - rx_phead;
+    if (r->err || rx_channels > 2 || (rx_prepared != 0 && rx_prepared != 1) ||
+        (rx_running != 0 && rx_running != 1) ||
+        rx_written < rx_consumed || rx_written - rx_consumed > HV_VSND_RING ||
+        (rx_written > rx_consumed && !d->rx_ring) ||
+        rx_pcount > HV_VSND_PENDING) {
+        r->err = 1;
+        return -1;
+    }
+    size_t rx_pend_pos = r->pos;
+    for (uint32_t i = 0; i < rx_pcount; i++) {
+        if (hv_virtq_elem_load(&tmp, r, 1) != 0) return -1;
+    }
+    uint32_t rx_ring_len = (uint32_t)(rx_written - rx_consumed);
+    size_t rx_ring_pos = r->pos;
+    if (hv_sread_bytes(r, NULL, rx_ring_len) != 0) return -1;
+    uint64_t rx_overruns = hv_sread_u64(r);
+    uint64_t rx_xfers = hv_sread_u64(r);
+    if (r->err) return -1;
+    if (dry_run) return 0;
+
+    HvStateReader vr = *r;
+    vr.pos = vio_pos;
+    if (hv_virtio_load(&d->vio, &vr, 0) != 0) return -1;
+
+    uint64_t now = now_ns();
+    d->channels = channels;
+    d->format = format;
+    d->rate = rate;
+    d->frame_bytes = frame_bytes;
+    d->rate_hz = rate_hz;
+    d->buffer_bytes = buffer_bytes;
+    d->period_bytes = period_bytes;
+    d->prepared = prepared;
+    d->running = running;
+    d->backend_active = 0;
+    if (d->ring) memset(d->ring, 0, HV_VSND_RING);
+    if (ring_len) {
+        uint32_t at = (uint32_t)(consumed % HV_VSND_RING);
+        uint32_t first = ring_len < HV_VSND_RING - at ? ring_len : HV_VSND_RING - at;
+        memcpy(d->ring + at, r->data + ring_pos, first);
+        if (ring_len > first) memcpy(d->ring, r->data + ring_pos + first, ring_len - first);
+    }
+    atomic_store(&d->written, written);
+    atomic_store(&d->consumed, consumed);
+    d->clock_start_ns = now;
+    d->clock_start_consumed = consumed;
+    memset(d->pending, 0, sizeof d->pending);
+    memset(d->pending_end, 0, sizeof d->pending_end);
+    d->phead = phead;
+    d->pcopy = pcopy;
+    d->ptail = ptail;
+    HvStateReader pr = *r;
+    pr.pos = pend_pos;
+    for (uint32_t i = 0; i < pcount; i++) {
+        uint32_t slot = (phead + i) % HV_VSND_PENDING;
+        hv_virtq_elem_load(&d->pending[slot], &pr, 0);
+        d->pending_end[slot] = hv_sread_u64(&pr);
+    }
+    d->underruns = underruns;
+    d->xfers = xfers;
+
+    d->rx_channels = rx_channels;
+    d->rx_format = rx_format;
+    d->rx_rate = rx_rate;
+    d->rx_frame_bytes = rx_frame_bytes;
+    d->rx_rate_hz = rx_rate_hz;
+    d->rx_buffer_bytes = rx_buffer_bytes;
+    d->rx_period_bytes = rx_period_bytes;
+    d->rx_prepared = rx_prepared;
+    d->rx_running = rx_running;
+    d->rx_backend_active = 0;
+    if (d->rx_ring) memset(d->rx_ring, 0, HV_VSND_RING);
+    if (rx_ring_len) {
+        uint32_t at = (uint32_t)(rx_consumed % HV_VSND_RING);
+        uint32_t first = rx_ring_len < HV_VSND_RING - at ? rx_ring_len : HV_VSND_RING - at;
+        memcpy(d->rx_ring + at, r->data + rx_ring_pos, first);
+        if (rx_ring_len > first) memcpy(d->rx_ring, r->data + rx_ring_pos + first, rx_ring_len - first);
+    }
+    atomic_store(&d->rx_written, rx_written);
+    atomic_store(&d->rx_consumed, rx_consumed);
+    d->rx_clock_start_ns = now;
+    d->rx_clock_start_bytes = rx_written;
+    memset(d->rx_pending, 0, sizeof d->rx_pending);
+    d->rx_phead = rx_phead;
+    d->rx_ptail = rx_ptail;
+    HvStateReader rpr = *r;
+    rpr.pos = rx_pend_pos;
+    for (uint32_t i = 0; i < rx_pcount; i++) {
+        uint32_t slot = (rx_phead + i) % HV_VSND_PENDING;
+        hv_virtq_elem_load(&d->rx_pending[slot], &rpr, 0);
+    }
+    d->rx_overruns = rx_overruns;
+    d->rx_xfers = rx_xfers;
+    return 0;
+}

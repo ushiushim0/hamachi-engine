@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "machine.h"
+#include "state_io.h"
 
 /* The vmapple configuration region: 64 KB of RAM the boot ROM reads, laid
    out as QEMU's hw/vmapple/cfg.c describes it. */
@@ -20,5 +21,7 @@ typedef struct HvCfgParams {
 
 /* Returns the host copy of the region (64 KB). */
 uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p);
+int hv_cfg_save(const uint8_t *cfg_mem, HvStateBuf *b);
+int hv_cfg_load(uint8_t *cfg_mem, HvStateReader *r, int dry_run);
 
 #endif

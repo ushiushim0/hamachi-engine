@@ -6,6 +6,7 @@
 
 #include "cpu.h"
 #include "jit_region.h"
+#include "state_io.h"
 
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
@@ -434,6 +435,7 @@ static inline uint64_t hv_share_va(HvRam *ram, uint64_t pg, uint64_t va, uint64_
     return (c & ~mask) | (va & mask);
 }
 int hv_knob_set(HvMachine *m, const char *name, int value);
+extern int (*hv_knob_other)(const char *name, int value); /* names that are no knob (the host's test commands): 1 if known */
 /* HV_PERFMAP=1 (profiling): each block placed is noted in <hv_perfmap_dir>/perfmap.txt, "hot words cold words va flags
    jit_gen" in hex, so a profile's samples in the JIT region can be put down to guest code (tools: perfmap.py). */
 extern const char *hv_perfmap_dir;
@@ -455,6 +457,8 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len);
 
 void hv_cpu_reset(HvCpu *cpu, HvMachine *m); /* CPU 0 */
 void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index);
+int hv_cpu_save(const HvCpu *cpu, HvStateBuf *b);
+int hv_cpu_load(HvCpu *cpu, HvStateReader *r, int dry_run);
 /* The CPU this thread runs (NULL outside the dispatcher: tests, devices). */
 extern __thread HvCpu *hv_self;
 void hv_dev_lock(HvMachine *m);

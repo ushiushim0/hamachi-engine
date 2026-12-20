@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "gicv3.h"
+#include "state_io.h"
 
 /* PL011 UART. Transmit is immediate, so the TX FIFO always reads empty. */
 typedef struct HvPl011 {
@@ -19,5 +20,7 @@ typedef struct HvPl011 {
 HvPl011 *hv_pl011_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid);
 /* Host side input; returns 0 if the RX FIFO was full. */
 int hv_pl011_receive(HvPl011 *u, uint8_t c);
+int hv_pl011_save(const HvPl011 *u, HvStateBuf *b);
+int hv_pl011_load(HvPl011 *u, HvStateReader *r, int dry_run);
 
 #endif

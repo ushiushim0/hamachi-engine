@@ -133,6 +133,40 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
     return 0;
 }
 
+/* A throw-away disk's written blocks to a file and back (tests of saving the machine, HV_STATE: the image itself stays as it
+   was, so without them a machine loaded in another process would miss what it wrote). {count, then block number + 1 and 4 KB
+   each}. The disk is at rest. */
+int hv_disk_overlay_write(HvDisk *d, const char *path) {
+    HvDiskOverlay *o = d ? d->ov : NULL;
+    if (!o) return 0;
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    uint64_t n = 0;
+    int ok = fwrite(&n, 8, 1, f) == 1;
+    for (size_t i = 0; i < o->cap && ok; i++)
+        if (o->keys[i]) ok = fwrite(&o->keys[i], 8, 1, f) == 1 && fwrite(o->data[i], OV_BLOCK, 1, f) == 1, n++;
+    ok = ok && fseek(f, 0, SEEK_SET) == 0 && fwrite(&n, 8, 1, f) == 1;
+    ok = fclose(f) == 0 && ok;
+    fprintf(stderr, "hengevm: state: %llu blocks of the throw-away disk %s\n", (unsigned long long)n, ok ? "kept" : "NOT written");
+    return ok ? 0 : -1;
+}
+
+int hv_disk_overlay_read(HvDisk *d, const char *path) {
+    if (!d || !d->ov) return 0;
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
+    uint64_t n = 0, key = 0;
+    uint8_t *buf = malloc(OV_BLOCK);
+    int ok = buf && fread(&n, 8, 1, f) == 1;
+    for (uint64_t i = 0; i < n && ok; i++)
+        ok = fread(&key, 8, 1, f) == 1 && key && fread(buf, OV_BLOCK, 1, f) == 1 && hv_disk_write(d, (key - 1) * OV_BLOCK, buf, OV_BLOCK) == 0;
+    free(buf);
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
 void hv_disk_close(HvDisk *d) {
     if (d->fd >= 0) close(d->fd);
     if (d->wfd >= 0) close(d->wfd);

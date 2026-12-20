@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "gicv3.h"
+#include "state_io.h"
 
 /* PL031 real-time clock: seconds since 1970, from host time plus an offset. */
 typedef struct HvPl031 {
@@ -16,5 +17,7 @@ typedef struct HvPl031 {
 HvPl031 *hv_pl031_create(HvMachine *m, HvGic *gic, uint64_t pa, int intid);
 /* Raises the alarm interrupt when the match time has come. */
 void hv_pl031_tick(HvPl031 *r);
+int hv_pl031_save(const HvPl031 *r, HvStateBuf *b);
+int hv_pl031_load(HvPl031 *r, HvStateReader *rd, int dry_run);
 
 #endif

@@ -4,6 +4,7 @@
 #include <pthread.h>
 
 #include "virtio.h"
+#include "state_io.h"
 
 /* virtio-input (device type 18), Linux input event codes, as macOS's
    AppleVirtIOInput drivers expect: it calls a device with relative X/Y a
@@ -40,5 +41,8 @@ HvVirtioInput *hv_virtio_input_create(HvMachine *m, HvPcie *bus, int kind);
 void hv_virtio_input_send(HvVirtioInput *d, uint16_t type, uint16_t code, int32_t value);
 /* CPU thread: hand queued events to the guest's buffers. */
 void hv_virtio_input_poll(HvVirtioInput *d);
+/* Snapshot save/load (returns 0 on success, -1 on error). */
+int hv_virtio_input_save(HvVirtioInput *d, HvStateBuf *b);
+int hv_virtio_input_load(HvVirtioInput *d, HvStateReader *r, int dry_run);
 
 #endif

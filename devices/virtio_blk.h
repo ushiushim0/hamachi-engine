@@ -52,5 +52,9 @@ HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int a
 void hv_virtio_blk_poll(HvVirtioBlk *b);
 /* Tests: wait for the worker to finish everything submitted, then publish it. */
 void hv_virtio_blk_drain(HvVirtioBlk *b);
+/* Wait for all worker requests and queued completions to finish, then flush disk. */
+void hv_virtio_blk_quiesce(HvVirtioBlk *b);
+int hv_virtio_blk_save(HvVirtioBlk *b, HvStateBuf *buf);
+int hv_virtio_blk_load(HvVirtioBlk *b, HvStateReader *r, int dry_run);
 
 #endif

@@ -3,6 +3,7 @@
 
 #include "disk.h"
 #include "machine.h"
+#include "state_io.h"
 #include "virtio_usb.h"
 
 /* The vmapple "backdoor" block interface the boot ROM reads its disks
@@ -30,5 +31,7 @@ typedef struct HvBdif {
 void hv_bdif_poll(HvBdif *b);
 
 HvBdif *hv_bdif_create(HvMachine *m, uint64_t pa, HvDisk *root, HvDisk *aux);
+int hv_bdif_save(const HvBdif *d, HvStateBuf *b);
+int hv_bdif_load(HvBdif *d, HvStateReader *r, int dry_run);
 
 #endif
