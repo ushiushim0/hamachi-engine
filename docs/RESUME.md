@@ -70,12 +70,15 @@ second time; the screen before and after is the same picture. 3.4 GB: 2.3-2.9 s 
 - The calendar: the counter goes on where it stood, so macOS's clock was behind by the time away and stayed so (timed reads the right RTC and does nothing). host/state.c adds the time to XNU's
   clock_calend and the comm page's copy, found by their contents and checked against each other; if they are not exactly one, nothing is written. A menu clock shows it at its next minute.
 
-## Tested on the Fold7 (2026-12-20, by the button's own code, all on a throw-away disk)
+## Tested on the Fold7 (2026-12-20, by the button's own code, on a throw-away disk unless said otherwise)
 - 27.2: 2.7-3.7 s to save, 2.3-2.4 s to load, the desktop within about 3 s of the start; five times in a row in one session; in the middle of Spotlight; while afplay played (it played on); network after
   each; the clock 0.002 s off (sntp) after 86 s away.
 - Ventura 13.0.1 at its login window: the same, calendar too.
 - Another build: refused, "could not resume" shown, started as usual. A save that fails at its last step: said so, the Mac ran on.
 - test_state: 163 checks, 0 failures.
+- The real disk of the 27.2 test Mac: suspended twice in the middle of a loop writing and hashing 8 MB files (2.4-2.7 s to save, 2.9-3.9 s from the start to the desktop); the loop went on without a gap,
+  every finished file matched its hash, again after a shutdown and a boot; diskutil verifyVolume found the system and Data volumes OK. A copy of the first state put back after the Mac had run on was
+  refused ("the disk has changed since"), deleted, and the Mac started as usual.
 
-Not tested: the real disk; a phone restart in between; the screen folded or turned in between; hours or days away; phones with the Mac's memory on storage.
+Not tested: a phone restart in between; the screen folded or turned in between; hours or days away; phones with the Mac's memory on storage.
 Not done: an update of the app makes a suspended Mac start as usual (unsaved work lost; Home says so beforehand); the state holds the guest's memory unencrypted in the app's private folder, as the disk is.
