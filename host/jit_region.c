@@ -163,12 +163,60 @@ void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t 
     memcpy(start, src, bytes);
 }
 
-void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words) {
+void hv_jit_finish_ranges(HvJitRegion *region, uint32_t *const *starts, const size_t *words, int count) {
+#if defined(__linux__) && defined(__aarch64__)
+    (void)region;
+    int any = 0;
+    for (int i = 0; i < count; i++) {
+        if (starts[i] && words[i]) {
+            any = 1;
+            break;
+        }
+    }
+    if (!any) return;
+    static uint64_t cached_ctr;
+    uint64_t ctr = __atomic_load_n(&cached_ctr, __ATOMIC_RELAXED);
+    if (!ctr) {
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        ctr |= (1ull << 63);
+        __atomic_store_n(&cached_ctr, ctr, __ATOMIC_RELAXED);
+    }
+    size_t iline = (size_t)4u << (ctr & 0xfu);         /* CTR_EL0.IminLine [3:0] */
+    size_t dline = (size_t)4u << ((ctr >> 16) & 0xfu); /* CTR_EL0.DminLine [19:16] */
+    int idc = (int)((ctr >> 28) & 1u);
+    int dic = (int)((ctr >> 29) & 1u);
+    if (!idc) {
+        for (int i = 0; i < count; i++) {
+            if (!starts[i] || !words[i]) continue;
+            uintptr_t s = (uintptr_t)starts[i] & ~(dline - 1u);
+            uintptr_t e = (uintptr_t)(starts[i] + words[i]);
+            for (uintptr_t p = s; p < e; p += dline)
+                __asm__ volatile("dc cvau, %0" :: "r"(p) : "memory");
+        }
+    }
+    if (!idc || !dic) __asm__ volatile("dsb ish" ::: "memory");
+    if (!dic) {
+        for (int i = 0; i < count; i++) {
+            if (!starts[i] || !words[i]) continue;
+            uintptr_t s = (uintptr_t)starts[i] & ~(iline - 1u);
+            uintptr_t e = (uintptr_t)(starts[i] + words[i]);
+            for (uintptr_t p = s; p < e; p += iline)
+                __asm__ volatile("ic ivau, %0" :: "r"(p) : "memory");
+        }
+    }
+    __asm__ volatile("dsb ish\n\tisb" ::: "memory");
+#else
     (void)region;
 #if TARGET_OS_OSX
     if (!region->rw_diff) pthread_jit_write_protect_np(1);
 #endif
-    if (start && words) sys_icache_invalidate(start, words * sizeof(uint32_t));
+    for (int i = 0; i < count; i++)
+        if (starts[i] && words[i]) sys_icache_invalidate(starts[i], words[i] * sizeof(uint32_t));
+#endif
+}
+
+void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words) {
+    hv_jit_finish_ranges(region, &start, &words, 1);
 }
 
 /* Any thread: an even number of words (blocks stay 8-byte aligned), taken atomically. */

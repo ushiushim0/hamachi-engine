@@ -74,7 +74,7 @@ GPU_LIBS =
 endif
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_emulate $(B)/test_jit $(B)/test_mem \
-        $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_xhci $(B)/test_state
+        $(B)/test_mmu $(B)/test_ahead $(B)/test_exc $(B)/test_devices $(B)/test_xhci $(B)/test_state
 
 all: $(TESTS) $(B)/hengevm
 
@@ -204,6 +204,8 @@ $(B)/android/host/diag.o: android/host/emul_vectors.h android/host/emul_golden.h
 $(B)/test_emulate: tests/test_emulate.c tests/emulate_cases.h $(B)/core/emulate.o
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) tests/test_emulate.c $(B)/core/emulate.o -o $@
 $(B)/test_mmu: tests/test_mmu.c $(ENGINE)
+	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
+$(B)/test_ahead: tests/test_ahead.c $(ENGINE)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_devices: tests/test_devices.c $(B)/gen/devices_programs.o $(B)/gen/harness.o $(ENGINE) $(DEV) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) $^ $(LIBS) -o $@

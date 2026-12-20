@@ -2635,7 +2635,7 @@ static void write_chunk_tramps(HvMachine *m, uint32_t *tramp, HvColdSite *cs_bas
         (uint32_t)(cb >> 32),
     };
     hv_jit_write(&m->jit, tramp, tw, sizeof tw);
-    hv_jit_finish(&m->jit, tramp, CHUNK_TRAMP_WORDS);
+    hv_jit_finish_m(m, tramp, CHUNK_TRAMP_WORDS);
 }
 
 static HvColdSite *cs_reserve(HvMachine *m, int keep, uint32_t want, uint32_t min_need, uint32_t *got) {
@@ -2674,7 +2674,7 @@ static int chunk_take(HvMachine *m, int keep, uint32_t hot, uint32_t cold, uint3
     int cs_on = hv_cold_small;
     /* Moving on to the next segment ends the segment chunks (jit_gen), to the next keep segment or a full flush
        both (keep_gen too). */
-    uint64_t gen = keep ? __atomic_load_n(&m->keep_gen, __ATOMIC_SEQ_CST) : __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
+    uint64_t gen = keep ? __atomic_load_n(&m->keep_gen, __ATOMIC_ACQUIRE) : __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
     if (c->cs_on != cs_on || c->m != m || c->m_id != m->id || c->gen != gen || !c->hot ||
         (size_t)(c->cold - c->hot) < (size_t)hot + cold || (cs_on && (c->cs_cap - c->cs_used) < ncsites)) {
         size_t area = keep ? m->kseg_words : m->seg_words;
@@ -2782,14 +2782,11 @@ out:
     pthread_mutex_unlock(&mu);
 }
 
-int hv_translate_place(HvMachine *m, HvBlock *b) {
-    Emit *e = &E;
-    uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
-    uint32_t *dst, *cold, *tramp;
-    HvColdSite *cs_dst;
-    uint32_t cs_off;
-    if (chunk_take(m, e->keep, e->nhot + pad, e->ncold, e->cold_small ? e->ncsites : 0, &dst, &cold, &tramp, &cs_dst, &cs_off) != 0)
-        return -1;
+void hv_translate_perfmap_note(HvMachine *m, const HvBlock *b, const uint32_t *hot, uint32_t nhot, const uint32_t *cold, uint32_t ncold) {
+    perfmap_note(m, b, hot, nhot, cold, ncold);
+}
+
+static int place_patch(HvMachine *m, Emit *e, uint32_t *dst, uint32_t *cold, uint32_t *tramp, HvColdSite *cs_dst, uint32_t cs_off) {
     if (e->cold_small) {
         for (uint32_t k = 0; k < e->ncsites; k++) {
             HvColdSite s = e->csites[k];
@@ -2826,6 +2823,226 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
         else patch_branch(&e->hot[at], (cold + target) - (dst + at));
     }
+    return 0;
+}
+
+static void clear_emit_slots(HvMachine *m, const Emit *e) {
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t slot = e->site[k].slot;
+        m->slots[slot] = 0;
+        m->slot_site[slot] = 0;
+        m->slot_stub[slot] = 0;
+        m->slot_cond[slot] = 0;
+        m->slot_xa[slot] = 0;
+        m->slot_xpa[slot] = 0;
+    }
+}
+
+int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, int is_first) {
+    Emit *e = &E;
+    uint32_t pad = hv_knob[HV_K_TEST1] & ~1u;
+    Chunk *c = e->keep ? &kchunk : &nchunk;
+    uint32_t *dst, *cold, *tramp;
+    HvColdSite *cs_dst;
+    uint32_t cs_off;
+    uint32_t need_hot = e->nhot + pad;
+    uint32_t need_cs = e->cold_small ? e->ncsites : 0;
+    if (is_first) {
+        if (chunk_take(m, e->keep, need_hot, e->ncold, need_cs, &dst, &cold, &tramp, &cs_dst, &cs_off) != 0)
+            return -1;
+        batch->keep = e->keep;
+        batch->hot_lo = dst;
+        batch->hot_hi = c->hot;
+        batch->cold_lo = cold;
+        batch->cold_hi = cold + e->ncold;
+        batch->cs_start = cs_off;
+        batch->active = 1;
+        batch->nsites = 0;
+        batch->nall_slots = 0;
+    } else {
+        if (c->m != m || c->m_id != m->id || !c->hot ||
+            (size_t)(c->cold - c->hot) < (size_t)need_hot + e->ncold ||
+            (c->cs_on && (c->cs_cap - c->cs_used) < need_cs) ||
+            batch->nall_slots + e->nsite > HV_AHEAD_MAX_SITES * 2 ||
+            batch->nsites + e->nsite > HV_AHEAD_MAX_SITES) {
+            clear_emit_slots(m, e);
+            return -1;
+        }
+        dst = c->hot;
+        c->hot += need_hot;
+        c->cold -= e->ncold;
+        cold = c->cold;
+        tramp = c->tramp;
+        cs_off = c->cs_used;
+        cs_dst = c->cs_base + cs_off;
+        if (c->cs_on) c->cs_used += need_cs;
+    }
+    if (place_patch(m, e, dst, cold, tramp, cs_dst, cs_off) != 0) {
+        c->hot = dst;
+        c->cold = cold + e->ncold;
+        if (c->cs_on) c->cs_used = cs_off;
+        if (is_first) batch->active = 0;
+        clear_emit_slots(m, e);
+        return -1;
+    }
+    batch->hot_hi = c->hot;
+    batch->cold_lo = c->cold;
+    if (e->flat) {
+        hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
+        hv_jit_write(&m->jit, dst + e->pool_at, e->pool, e->npool * 8);
+    } else {
+        hv_jit_write(&m->jit, dst, e->hot, e->nhot * 4);
+        hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
+        hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
+    }
+    b->code = dst;
+    b->ventry = e->shared ? hv_jit_off(m, (e->flat ? dst : cold) + e->ventry_at) : 0;
+    for (uint32_t k = 0; k < e->nsite; k++) {
+        uint32_t slot = e->site[k].slot;
+        uint32_t *site_rx = (e->site[k].cold ? cold : dst) + e->site[k].at;
+        uint32_t *stub_rx = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
+        uint32_t *cond_rx = e->site[k].has_cond ? dst + e->site[k].cond_at : NULL;
+        m->slot_site[slot] = hv_jit_off(m, site_rx);
+        m->slot_stub[slot] = hv_jit_off(m, stub_rx);
+        m->slot_cond[slot] = cond_rx ? hv_jit_off(m, cond_rx) : 0;
+        if (batch->nall_slots < HV_AHEAD_MAX_SITES * 2) batch->all_slots[batch->nall_slots++] = slot;
+        if (!m->slot_xa[slot] && e->site[k].flags == b->flags &&
+            ((e->site[k].target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page) &&
+            batch->nsites < HV_AHEAD_MAX_SITES) {
+            batch->sites[batch->nsites++] = (HvAheadSite){
+                .target = e->site[k].target,
+                .slot = slot,
+                .site_rx = site_rx,
+                .stub_rx = stub_rx,
+                .cond_rx = cond_rx,
+                .same_page = 1,
+            };
+        }
+    }
+    return 0;
+}
+
+int hv_translate_batch_has_room(HvMachine *m, const HvAheadBatch *batch) {
+    Chunk *c = batch->keep ? &kchunk : &nchunk;
+    return c->m == m && c->m_id == m->id && c->hot != NULL &&
+           (size_t)(c->cold - c->hot) >= 256 &&
+           (!c->cs_on || (c->cs_cap - c->cs_used) >= 8) &&
+           batch->nsites + 8 <= HV_AHEAD_MAX_SITES &&
+           batch->nall_slots + 8 <= HV_AHEAD_MAX_SITES * 2;
+}
+
+void hv_translate_batch_chain_and_finish(HvMachine *m, HvAheadBatch *batch, HvBlock *blocks, int nbatch, uint32_t maker) {
+    if (m->chain && !m->trace) {
+        const uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+        for (uint32_t k = 0; k < batch->nsites; k++) {
+            const HvAheadSite *s = &batch->sites[k];
+            if (!s->same_page || s->target == m->stop_pc || s->target == m->stop_pc2) continue;
+            const uint32_t *code = NULL;
+            HvBlock *tb = NULL;
+            for (int j = 0; j < nbatch; j++) {
+                if (blocks[j].va == s->target) {
+                    code = blocks[j].code;
+                    break;
+                }
+            }
+            if (!code && nbatch > 0 && (s->target & ~page_mask) == (blocks[0].va & ~page_mask)) {
+                uint64_t tpa = blocks[0].pa + (s->target - blocks[0].va);
+                tb = hv_block_find(m, hv_block_hash(s->target, tpa, blocks[0].flags), s->target, tpa, blocks[0].flags, blocks[0].gen);
+                if (tb && tb->maker == maker) code = tb->code;
+            }
+            if (!code) continue;
+            int64_t off = code - s->site_rx;
+            int patched = 0;
+            if (hv_far_adrp) {
+                uint32_t *far_rx = s->stub_rx - HV_CHAIN_FAR_ADRP_WORDS;
+                int use_far = 0;
+                if (off >= -(1 << 25) && off < (1 << 25)) {
+                    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                    hv_jit_write(&m->jit, s->site_rx, &insn, 4);
+                    patched = 1;
+                } else {
+                    int64_t foff = far_rx - s->site_rx;
+                    uint32_t fw[3];
+                    if (foff >= -(1 << 25) && foff < (1 << 25) && hv_encode_far_adrp(fw, far_rx, code)) {
+                        hv_jit_write(&m->jit, far_rx, fw, sizeof fw);
+                        uint32_t insn = 0x14000000u | (uint32_t)(foff & 0x3ffffff);
+                        hv_jit_write(&m->jit, s->site_rx, &insn, 4);
+                        use_far = 1;
+                        patched = 1;
+                    }
+                }
+                if (s->cond_rx) {
+                    uint32_t orig = *(const uint32_t *)((const uint8_t *)s->cond_rx + m->jit.rw_diff);
+                    uint32_t insn = orig;
+                    if (hv_branch_retarget(&insn, code - s->cond_rx)) {
+                        hv_jit_write(&m->jit, s->cond_rx, &insn, 4);
+                        patched = 1;
+                    } else if (use_far && (insn = orig, hv_branch_retarget(&insn, far_rx - s->cond_rx))) {
+                        hv_jit_write(&m->jit, s->cond_rx, &insn, 4);
+                        patched = 1;
+                    }
+                }
+            } else {
+                uint32_t *far_rx = s->stub_rx - HV_CHAIN_FAR_WORDS;
+                if (!(off >= -(1 << 25) && off < (1 << 25))) off = far_rx - s->site_rx;
+                if (off >= -(1 << 25) && off < (1 << 25)) {
+                    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                    hv_jit_write(&m->jit, s->site_rx, &insn, 4);
+                    patched = 1;
+                }
+                if (s->cond_rx) {
+                    uint32_t orig = *(const uint32_t *)((const uint8_t *)s->cond_rx + m->jit.rw_diff);
+                    uint32_t insn = orig;
+                    if (hv_branch_retarget(&insn, code - s->cond_rx) || (insn = orig, hv_branch_retarget(&insn, far_rx - s->cond_rx))) {
+                        hv_jit_write(&m->jit, s->cond_rx, &insn, 4);
+                        patched = 1;
+                    }
+                }
+            }
+            if (patched) {
+                m->slots[s->slot] = (uint64_t)(uintptr_t)code;
+                if (tb) hv_note_ahead_used(m, tb);
+                if (m->stats_interval) m->stats.chained_early++;
+            }
+        }
+    }
+    uint32_t *starts[2] = {batch->cold_lo, batch->hot_lo};
+    size_t lens[2] = {(size_t)(batch->cold_hi - batch->cold_lo), (size_t)(batch->hot_hi - batch->hot_lo)};
+    hv_jit_finish_ranges_m(m, starts, lens, 2);
+}
+
+void hv_translate_batch_rollback(HvMachine *m, HvAheadBatch *batch) {
+    for (uint32_t k = 0; k < batch->nall_slots; k++) {
+        uint32_t s = batch->all_slots[k];
+        m->slots[s] = 0;
+        m->slot_site[s] = 0;
+        m->slot_stub[s] = 0;
+        m->slot_cond[s] = 0;
+        m->slot_xa[s] = 0;
+        m->slot_xpa[s] = 0;
+    }
+    batch->nall_slots = 0;
+    batch->nsites = 0;
+    if (batch->active) {
+        Chunk *c = batch->keep ? &kchunk : &nchunk;
+        if (c->m == m && c->m_id == m->id) {
+            c->hot = batch->hot_lo;
+            c->cold = batch->cold_hi;
+            if (c->cs_on) c->cs_used = batch->cs_start;
+        }
+        batch->active = 0;
+    }
+}
+
+int hv_translate_place(HvMachine *m, HvBlock *b) {
+    Emit *e = &E;
+    uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
+    uint32_t *dst, *cold, *tramp;
+    HvColdSite *cs_dst;
+    uint32_t cs_off;
+    if (chunk_take(m, e->keep, e->nhot + pad, e->ncold, e->cold_small ? e->ncsites : 0, &dst, &cold, &tramp, &cs_dst, &cs_off) != 0)
+        return -1;
+    if (place_patch(m, e, dst, cold, tramp, cs_dst, cs_off) != 0) return -1;
     /* Exits in the page to blocks that exist already (or back to this one's
        start) are chained now, in the copy about to be written: no trip through
        the dispatcher to do it. As chain() does for the rest. Not from a block that
@@ -2836,20 +3053,22 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     for (uint32_t k = 0; k < e->nsite && !m->trace && !raced; k++) { /* tracing logs every block entry */
         uint32_t slot = e->site[k].slot;
         uint64_t t = e->site[k].target;
-        if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2) continue; /* the dispatcher stops there */
+        if (m->slot_xa[slot] || e->site[k].flags != b->flags || t == m->stop_pc || t == m->stop_pc2 ||
+            ((t & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page)) continue; /* the dispatcher stops there, or cross-page shared exit */
         const uint32_t *code = NULL;
+        HvBlock *tb = NULL;
         if (t == b->va) code = dst;
         else {
-            uint64_t pa = (b->pa & ~((1ull << HV_TLB_PAGE_BITS) - 1)) | (t & ((1ull << HV_TLB_PAGE_BITS) - 1));
-            HvBlock *tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
+            uint64_t pa = b->pa + (t - b->va);
+            tb = hv_block_find(m, hv_block_hash(t, pa, b->flags), t, pa, b->flags, b->gen);
             /* Only to this CPU's own blocks: one another CPU just wrote must be
                entered through an isb first (the dispatcher, a light lookup). */
             if (tb && tb->maker == b->maker) code = tb->code;
         }
         if (!code) continue;
-        m->slots[slot] = (uint64_t)(uintptr_t)code;
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
+        int patched = 0;
         if (hv_far_adrp) {
             uint32_t far_off_w = e->site[k].stub - HV_CHAIN_FAR_ADRP_WORDS;
             const uint32_t *far_rx = (e->site[k].stub_cold ? cold : dst) + far_off_w;
@@ -2857,42 +3076,58 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             int use_far = 0;
             if (off >= -(1 << 25) && off < (1 << 25)) {
                 (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                patched = 1;
             } else {
                 int64_t foff = far_rx - ((e->site[k].cold ? cold : dst) + at);
                 if (foff >= -(1 << 25) && foff < (1 << 25) && hv_encode_far_adrp(far_buf, far_rx, code)) {
                     (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(foff & 0x3ffffff);
                     use_far = 1;
+                    patched = 1;
                 }
             }
             if (e->site[k].has_cond) {
                 uint32_t *c = &e->hot[e->site[k].cond_at], insn = *c;
-                if (hv_branch_retarget(&insn, code - (dst + e->site[k].cond_at)))
+                if (hv_branch_retarget(&insn, code - (dst + e->site[k].cond_at))) {
                     *c = insn;
-                else if (use_far && (insn = *c, hv_branch_retarget(&insn, far_rx - (dst + e->site[k].cond_at))))
+                    patched = 1;
+                } else if (use_far && (insn = *c, hv_branch_retarget(&insn, far_rx - (dst + e->site[k].cond_at)))) {
                     *c = insn;
+                    patched = 1;
+                }
             }
         } else {
             const uint32_t *far = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub - HV_CHAIN_FAR_WORDS; /* out of reach: through the slot */
             if (!(off >= -(1 << 25) && off < (1 << 25))) off = far - ((e->site[k].cold ? cold : dst) + at);
-            if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+            if (off >= -(1 << 25) && off < (1 << 25)) {
+                (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                patched = 1;
+            }
             if (e->site[k].has_cond) {
                 uint32_t *c = &e->hot[e->site[k].cond_at], insn = *c;
-                if (hv_branch_retarget(&insn, code - (dst + e->site[k].cond_at)) || (insn = *c, hv_branch_retarget(&insn, far - (dst + e->site[k].cond_at))))
+                if (hv_branch_retarget(&insn, code - (dst + e->site[k].cond_at)) || (insn = *c, hv_branch_retarget(&insn, far - (dst + e->site[k].cond_at)))) {
                     *c = insn;
+                    patched = 1;
+                }
             }
         }
-        if (m->stats_interval) m->stats.chained_early++;
+        if (patched) {
+            m->slots[slot] = (uint64_t)(uintptr_t)code;
+            if (tb) hv_note_ahead_used(m, tb);
+            if (m->stats_interval) m->stats.chained_early++;
+        }
     }
     if (e->flat) {
         hv_jit_write(&m->jit, dst, e->hot, e->pool_at * 4);
         hv_jit_write(&m->jit, dst + e->pool_at, e->pool, e->npool * 8);
+        hv_jit_finish_m(m, dst, e->nhot);
     } else {
         hv_jit_write(&m->jit, dst, e->hot, e->nhot * 4);
         hv_jit_write(&m->jit, cold, e->cold, e->pool_at * 4);
         hv_jit_write(&m->jit, cold + e->pool_at, e->pool, e->npool * 8);
-        hv_jit_finish(&m->jit, cold, e->ncold);
+        uint32_t *starts[2] = {cold, dst};
+        size_t lens[2] = {e->ncold, e->nhot};
+        hv_jit_finish_ranges_m(m, starts, lens, 2);
     }
-    hv_jit_finish(&m->jit, dst, e->nhot);
     b->code = dst;
     b->ventry = e->shared ? hv_jit_off(m, (e->flat ? dst : cold) + e->ventry_at) : 0;
     if (hv_knob[HV_K_PERFMAP]) perfmap_note(m, b, dst, e->nhot, e->flat ? NULL : cold, e->flat ? 0 : e->ncold);

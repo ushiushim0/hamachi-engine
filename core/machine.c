@@ -27,7 +27,7 @@ static int init_rest(HvMachine *m);
 int hv_far_adrp;
 int hv_cold_small;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -478,7 +478,8 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     __atomic_store_n(&r->code_mask[pg], 0, __ATOMIC_SEQ_CST); /* before the generation: a block made under the new one marks its own */
     r->code_pages[pg] = 0;
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
-    m->stats.flush_smc++;
+    __atomic_add_fetch(&m->stats.flush_smc, 1, __ATOMIC_RELAXED);
+    if (hv_self && hv_self->pc_state) hv_self->pc_state->smc_seq++;
     if (m->stats_interval) m->stats.smc_by[!hv_self ? 2 : hv_self->el ? 1 : 0]++;
     if (hv_smc_counts && pg < hv_smc_pages) {
         hv_smc_counts[pg]++;
@@ -505,7 +506,7 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
         if (site) {
             uint32_t insn = 0x14000000u | (uint32_t)((hv_jit_at(m, m->slot_stub[idx]) - site) & 0x3ffffff); /* back to its stub */
             hv_jit_write(&m->jit, site, &insn, 4);
-            hv_jit_finish(&m->jit, site, 1);
+            hv_jit_finish_m(m, site, 1);
         }
         /* HV_FAR_ADRP: unchaining runs without STW, so a CPU could still be between adrp and add.
            Mark slot_xa with an unaligned sentinel so chain() never re-chains and overwrites far[0..1]

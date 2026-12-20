@@ -53,6 +53,36 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_emit_nogroup(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail);
 int hv_translate_place(HvMachine *m, HvBlock *b);
+
+#define HV_AHEAD_MAX 64
+#define HV_AHEAD_MAX_SITES 256
+
+typedef struct HvAheadSite {
+    uint64_t target;    /* canonical VA (b->va space) */
+    uint32_t slot;      /* slot index in m->slots */
+    uint32_t *site_rx;  /* rx addr of B instruction */
+    uint32_t *stub_rx;  /* rx addr of stub */
+    uint32_t *cond_rx;  /* rx addr of conditional branch, or NULL */
+    uint8_t same_page;  /* 1 if same-page (slot_xa == 0) and flags == b->flags */
+} HvAheadSite;
+
+typedef struct HvAheadBatch {
+    uint32_t *hot_lo, *hot_hi;
+    uint32_t *cold_lo, *cold_hi;
+    uint32_t cs_start;
+    int keep;
+    int active;
+    uint32_t nsites;
+    HvAheadSite sites[HV_AHEAD_MAX_SITES];
+    uint32_t nall_slots;
+    uint32_t all_slots[HV_AHEAD_MAX_SITES * 2];
+} HvAheadBatch;
+
+int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, int is_first);
+int hv_translate_batch_has_room(HvMachine *m, const HvAheadBatch *batch);
+void hv_translate_batch_chain_and_finish(HvMachine *m, HvAheadBatch *batch, HvBlock *blocks, int nbatch, uint32_t maker);
+void hv_translate_batch_rollback(HvMachine *m, HvAheadBatch *batch);
+void hv_translate_perfmap_note(HvMachine *m, const HvBlock *b, const uint32_t *hot, uint32_t nhot, const uint32_t *cold, uint32_t ncold);
 uint32_t hv_translate_last_words(void);
 #define HV_CHAIN_FAR_WORDS 4 /* a chainable exit's far jump, just before its stub */
 #define HV_CHAIN_FAR_ADRP_WORDS 3 /* HV_FAR_ADRP: adrp+add+br far jump, just before its stub */

@@ -1088,6 +1088,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 #undef FAIL
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
+    hv_note_ahead_used(m, b);
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
         uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
         uint64_t tag = va ^ cpu->ijc_salt[kernel];

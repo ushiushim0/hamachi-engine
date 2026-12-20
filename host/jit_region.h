@@ -33,6 +33,7 @@ void hv_jit_region_discard(HvJitRegion *region, size_t word_off, size_t words);
 /* Copy `words` instructions to start (an executable address) and make them runnable. */
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes);
 void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words);
+void hv_jit_finish_ranges(HvJitRegion *region, uint32_t *const *starts, const size_t *words, int count);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);

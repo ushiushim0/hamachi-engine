@@ -69,6 +69,7 @@ typedef struct HvBlock {
     uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
     uint8_t shared;      /* HV_SHARE: va is the page's canonical VA; the code adds cpu->vdelta to the VAs it makes */
     uint8_t keep;        /* in the keep area: only its own segments' turn drops it (hv_flush_keep_segment) */
+    uint8_t ahead;       /* HV_AHEAD: translated ahead on a miss, cleared on first use when stats are on */
     uint32_t seq;        /* m->code_seq when it was published (its code written and the caches cleaned before) */
 } HvBlock;
 _Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live");
@@ -154,6 +155,10 @@ typedef struct HvStats {
     uint64_t group_degrouped; /* HV_COLD_SMALL: group sites re-translated without grouping */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
+    uint64_t ahead_made;    /* HV_AHEAD: extra blocks translated ahead on a miss */
+    uint64_t ahead_used;    /* of them, first reached via lookup, chain, or branch cache */
+    uint64_t lookup_misses; /* lookup() cold misses that entered translation */
+    uint64_t cache_cleans;  /* hv_jit_finish* calls */
 } HvStats;
 
 #define HV_MAX_CPUS 8
@@ -231,6 +236,7 @@ typedef struct HvPerCpu {
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint64_t walk_page[8];       /* the page walk k (walk_seq 2k -> 2k+1) fills, at [k % 8]; HV_WALK_ANY: a process switch */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
+    uint64_t smc_seq;            /* bumped by this CPU's own hv_invalidate_code calls (exact same-CPU SMC exit check) */
     HvTlbStash stash[HV_STASHES];
     uint64_t stash_clock;
 } HvPerCpu;
@@ -394,6 +400,29 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
     return NULL;
 }
 
+static inline void hv_note_ahead_used(HvMachine *m, HvBlock *b) {
+    if (m->stats_interval && __atomic_load_n(&b->ahead, __ATOMIC_RELAXED)) {
+        if (__atomic_exchange_n(&b->ahead, 0, __ATOMIC_RELAXED))
+            __atomic_fetch_add(&m->stats.ahead_used, 1, __ATOMIC_RELAXED);
+    }
+}
+
+static inline void hv_jit_finish_m(HvMachine *m, uint32_t *start, size_t words) {
+    hv_jit_finish(&m->jit, start, words);
+    if (m->stats_interval && start && words) __atomic_fetch_add(&m->stats.cache_cleans, 1, __ATOMIC_RELAXED);
+}
+
+static inline void hv_jit_finish_ranges_m(HvMachine *m, uint32_t *const *starts, const size_t *words, int count) {
+    hv_jit_finish_ranges(&m->jit, starts, words, count);
+    if (m->stats_interval) {
+        for (int i = 0; i < count; i++)
+            if (starts[i] && words[i]) {
+                __atomic_fetch_add(&m->stats.cache_cleans, 1, __ATOMIC_RELAXED);
+                break;
+            }
+    }
+}
+
 int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
@@ -411,7 +440,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_FAR_ADRP, HV_K_IJC_HOT2, HV_K_VCLOCK, HV_K_COLD_SMALL, HV_K_XREFILL, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_FAR_ADRP, HV_K_IJC_HOT2, HV_K_VCLOCK, HV_K_COLD_SMALL, HV_K_XREFILL, HV_K_AHEAD, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_cold_small_alloc(HvMachine *m);
 

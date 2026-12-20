@@ -122,18 +122,24 @@ static void empty_segment(HvMachine *m, int keep, uint32_t s) {
             uint32_t *site = hv_jit_at(m, m->slot_site[i]), *stub = hv_jit_at(m, m->slot_stub[i]), *cond = hv_jit_at(m, m->slot_cond[i]);
             m->slots[i] = 0;
             m->slot_xpa[i] = 0;
+            uint32_t *starts[2] = {NULL, NULL};
+            size_t lens[2] = {0, 0};
+            int nclean = 0;
             if (site && stub) {
                 uint32_t insn = 0x14000000u | (uint32_t)((stub - site) & 0x3ffffff);
                 hv_jit_write(&m->jit, site, &insn, 4);
-                hv_jit_finish(&m->jit, site, 1);
+                starts[nclean] = site;
+                lens[nclean++] = 1;
             }
             if (cond && site) {
                 uint32_t insn = *cond;
                 if (hv_branch_retarget(&insn, site - cond)) {
                     hv_jit_write(&m->jit, cond, &insn, 4);
-                    hv_jit_finish(&m->jit, cond, 1);
+                    starts[nclean] = cond;
+                    lens[nclean++] = 1;
                 }
             }
+            if (nclean) hv_jit_finish_ranges_m(m, starts, lens, nclean);
         }
     /* The lists of cross-page chains into each page, again from the slots still chained. */
     for (int i = 0; i < m->nram; i++) memset(m->ram[i].xhead, 0, m->ram[i].npages * sizeof *m->ram[i].xhead);
@@ -181,7 +187,7 @@ static void empty_segment(HvMachine *m, int keep, uint32_t s) {
                     uint32_t *bs = hv_jit_at(m, p.b_off);
                     if (bs) {
                         hv_jit_write(&m->jit, bs, &p.orig_insn, 4);
-                        hv_jit_finish(&m->jit, bs, 1);
+                        hv_jit_finish_m(m, bs, 1);
                     }
                 }
                 if (m->cold_sites && p.cs_idx < m->max_cold_sites) {
@@ -281,7 +287,7 @@ void hv_flush_blocks(HvMachine *m) {
         size_t bytes = (size_t)m->jit.capacity * 4;
         uint32_t *rw = (uint32_t *)((uint8_t *)m->jit.base + m->jit.rw_diff);
         for (size_t i = 0; i < bytes / 4; i++) rw[i] = 0;
-        hv_jit_finish(&m->jit, m->jit.base, m->jit.capacity);
+        hv_jit_finish_m(m, m->jit.base, m->jit.capacity);
     } else {
         hv_jit_region_discard(&m->jit, 0, m->jit.capacity);
         size_t pg = host_page_size();
@@ -393,12 +399,21 @@ static void block_dump(const HvBlock *b, const uint32_t *code) {
     pthread_mutex_unlock(&mu);
 }
 
+static int ahead_queue_has(const uint64_t *q, uint32_t qn, uint64_t v) {
+    for (uint32_t i = 0; i < qn; i++)
+        if (q[i] == v) return 1;
+    return 0;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
     HvMachine *m = cpu->m;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->pa == pa && c->flags == flags && hv_block_ram(m, c)->page_gen[c->pg] == c->gen) return c;
+    if (c && c->pa == pa && c->flags == flags && hv_block_ram(m, c)->page_gen[c->pg] == c->gen) {
+        hv_note_ahead_used(m, c);
+        return c;
+    }
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
     /* HV_SHARE: dyld and programs, slid elsewhere in each process, keyed and translated at their page's canonical VA */
@@ -407,6 +422,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     HvBlock *b = find(m, h, kva, pa, flags, gen);
     if (b) {
+        hv_note_ahead_used(m, b);
         jc[j].va = va, jc[j].b = b;
         return b;
     }
@@ -415,8 +431,28 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         for (HvBlock *o = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE); o && !stale; o = __atomic_load_n(&o->next, __ATOMIC_ACQUIRE))
             stale = o->va == kva && o->pa == pa && o->flags == flags;
 
+    if (m->stats_interval) __atomic_fetch_add(&m->stats.lookup_misses, 1, __ATOMIC_RELAXED);
     int want = 0; /* what to flush if this fails: 1 everything, 2 on to the next segment, 0 what is pending already */
     if (m->flush_pending) goto flush_unlocked;
+    int hot_sr = 0;
+    if (!(flags & HV_BLOCK_EL1) && va >= 0x180000000ull && va < 0x400000000ull && m->keep_end > m->keep_base) {
+        uint32_t hs = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
+        uint64_t bit = 1ull << (hs & 63);
+        if (__atomic_fetch_or(&seen_sr[hs >> 6], bit, __ATOMIC_RELAXED) & bit) {
+            /* With one keep segment it is never emptied but all at once: leave the kernel's code a third of it. */
+            if (m->nkseg > 1 || (m->keep_used < (m->kseg_words / 100) * 68 && m->kseg_nslots[0] < (uint32_t)((uint64_t)m->kseg_slots * 68 / 100)))
+                hot_sr = 1;
+        }
+    }
+    int keep = ((flags & HV_BLOCK_EL1) || hot_sr) && m->keep_end > m->keep_base; /* kernel + hot dyld shared cache */
+    int shared = hv_share_ok(ram, va, pa, flags);
+    int ahead_max = (m->chain && !m->trace) ? hv_knob[HV_K_AHEAD] : 0;
+    if (ahead_max < 0) ahead_max = 0;
+    if (ahead_max > HV_AHEAD_MAX) ahead_max = HV_AHEAD_MAX;
+    int mask_code = hv_knob[HV_K_CODEMASK];
+
+retry_lookup:
+    gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     /* Writes to this page must take the slow path from now on so we notice them:
        before its code is read (so a write after that, or the IC IVAU after it,
        invalidates what we make), and without the lock (it may scan every CPU's
@@ -430,24 +466,246 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* HV_CODE_MASK: writes to this page that miss its code leave its blocks (hv_phys_write); one running while this
        block is made may have changed what it reads, so they are counted first (before the mask: see below). */
-    int mask_code = hv_knob[HV_K_CODEMASK];
-    uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_SEQ_CST) : 0;
-    uint32_t ws0 = mask_code ? __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) : 0;
-    /* Translate without the lock, into this thread's buffer... */
-    HvBlock nb = {.va = kva, .pa = pa, .flags = flags, .gen = gen, .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST),
-                  .shared = (uint32_t)hv_share_ok(ram, va, pa, flags)};
-    int hot_sr = 0;
-    if (!(flags & HV_BLOCK_EL1) && va >= 0x180000000ull && va < 0x400000000ull && m->keep_end > m->keep_base) {
-        uint32_t hs = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
-        uint64_t bit = 1ull << (hs & 63);
-        if (__atomic_fetch_or(&seen_sr[hs >> 6], bit, __ATOMIC_RELAXED) & bit) {
-            /* With one keep segment it is never emptied but all at once: leave the kernel's code a third of it. */
-            if (m->nkseg > 1 || (m->keep_used < (m->kseg_words / 100) * 68 && m->kseg_nslots[0] < (uint32_t)((uint64_t)m->kseg_slots * 68 / 100)))
-                hot_sr = 1;
-        }
+    uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_ACQUIRE) : 0;
+    uint32_t ws0 = mask_code ? __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_ACQUIRE) : 0;
 
+    if (ahead_max > 0 && !(mask_code && ws0 != we0)) {
+        static __thread HvBlock batch_blocks[1 + HV_AHEAD_MAX];
+        static __thread HvAheadBatch ahead_batch;
+        static __thread uint32_t *pm_hot[1 + HV_AHEAD_MAX], *pm_cold[1 + HV_AHEAD_MAX];
+        static __thread uint32_t pm_nhot[1 + HV_AHEAD_MAX], pm_ncold[1 + HV_AHEAD_MAX];
+        uint64_t page_mask = (1ull << HV_TLB_PAGE_BITS) - 1;
+        uint64_t page_va = va & ~page_mask, page_pa = pa & ~page_mask;
+        uint64_t safe_va_lo = va, safe_va_hi = va + 4ull * avail;
+        int table = !(flags & HV_BLOCK_EL1) ? 0 : (flags & HV_BLOCK_PAN) ? 2 : 1;
+        const HvTlbEntry *te = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
+        if (page_pa >= ram->pa && page_pa + page_mask + 1 - ram->pa <= ram->size &&
+            __atomic_load_n(&te->exec_tag, __ATOMIC_RELAXED) == hv_exec_key(page_va, te->addend) &&
+            (uint64_t)te->addend == (uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va) {
+            safe_va_lo = page_va;
+            safe_va_hi = page_va + page_mask + 1;
+        }
+        int64_t slide = (int64_t)(va - kva);
+        int do_pm = hv_knob[HV_K_PERFMAP] != 0;
+        uint32_t jit_gen0 = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
+        uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
+        batch_blocks[0] = (HvBlock){
+            .va = kva, .pa = pa, .flags = flags, .gen = gen,
+            .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg,
+            .maker = cpu->index + 1, .jit_gen = jit_gen0,
+            .shared = (uint8_t)shared, .keep = (uint8_t)keep,
+        };
+        if (hv_translate_emit(m, &batch_blocks[0], code, avail) != 0) {
+            want = 1;
+            goto flush_unlocked;
+        }
+        uint64_t code_bits = mask_code ? hv_code_bits(pa, 4ull * hv_translate_last_read(&batch_blocks[0])) : 0;
+        uint64_t hot_w = hv_translate_last_hot_words();
+        uint64_t cold_w = hv_translate_last_cold_words();
+        uint64_t insns_total = batch_blocks[0].ninsns;
+        size_t used0 = m->seg_used + m->keep_used;
+        if (hv_translate_place_deferred(m, &batch_blocks[0], &ahead_batch, 1) != 0) {
+            pthread_mutex_lock(&m->tr_mu);
+            if (batch_blocks[0].keep && m->nkseg < 2) m->stats.flush_full++, want = 1;
+            else want = batch_blocks[0].keep ? 4 : 2;
+            goto flush;
+        }
+        if (do_pm) {
+            pm_hot[0] = batch_blocks[0].code;
+            pm_nhot[0] = hv_translate_last_hot_words();
+            pm_ncold[0] = hv_translate_last_cold_words();
+            pm_cold[0] = ahead_batch.cold_lo;
+        }
+        int nbatch = 1;
+        uint64_t q[256];
+        uint32_t qh = 0, qt = 0;
+        for (uint32_t k = 0; k < ahead_batch.nsites && qt < 256; k++) {
+            const HvAheadSite *s = &ahead_batch.sites[k];
+            if (!s->same_page) continue;
+            uint64_t tkva = s->target;
+            uint64_t tva = (uint64_t)((int64_t)tkva + slide);
+            if ((tva & 3) || tva < safe_va_lo || tva >= safe_va_hi || tkva == kva ||
+                tva == m->stop_pc || tva == m->stop_pc2 || tkva == m->stop_pc || tkva == m->stop_pc2)
+                continue;
+            if (!ahead_queue_has(q, qt, tkva)) q[qt++] = tkva;
+        }
+        while (qh < qt && nbatch < 1 + ahead_max) {
+            if (!hv_translate_batch_has_room(m, &ahead_batch) ||
+                __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
+                __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen ||
+                (mask_code && __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_RELAXED) != ws0) ||
+                (uint32_t)__atomic_load_n(&m->nblocks, __ATOMIC_RELAXED) + (uint32_t)nbatch + 1 >= m->max_blocks)
+                break;
+            uint64_t tkva = q[qh++];
+            uint64_t tva = (uint64_t)((int64_t)tkva + slide);
+            int64_t delta = (int64_t)(tva - va);
+            uint64_t tpa = (uint64_t)((int64_t)pa + delta);
+            if (tpa < ram->pa || tpa - ram->pa >= ram->size || ((tpa - ram->pa) >> HV_TLB_PAGE_BITS) != pg) continue;
+            uint32_t tavail = (uint32_t)((safe_va_hi - tva) / 4);
+            uint64_t ram_left = ram->size - (tpa - ram->pa);
+            if ((uint64_t)tavail * 4 > ram_left) tavail = (uint32_t)(ram_left / 4);
+            if (!tavail) continue;
+            if (find(m, hash_of(tkva, tpa, flags), tkva, tpa, flags, gen)) continue;
+            HvBlock *nbp = &batch_blocks[nbatch];
+            *nbp = (HvBlock){
+                .va = tkva, .pa = tpa, .flags = flags, .gen = gen,
+                .ram = batch_blocks[0].ram, .pg = batch_blocks[0].pg,
+                .maker = batch_blocks[0].maker, .jit_gen = jit_gen0,
+                .shared = (uint8_t)shared, .keep = (uint8_t)keep,
+            };
+            const uint32_t *tcode = (const uint32_t *)((const uint8_t *)code + delta);
+            if (hv_translate_emit(m, nbp, tcode, tavail) != 0) continue;
+            uint32_t sites_before = ahead_batch.nsites;
+            if (hv_translate_place_deferred(m, nbp, &ahead_batch, 0) != 0) break;
+            if (mask_code) code_bits |= hv_code_bits(tpa, 4ull * hv_translate_last_read(nbp));
+            uint32_t bw_hot = hv_translate_last_hot_words();
+            uint32_t bw_cold = hv_translate_last_cold_words();
+            hot_w += bw_hot;
+            cold_w += bw_cold;
+            insns_total += nbp->ninsns;
+            if (do_pm) {
+                pm_hot[nbatch] = nbp->code;
+                pm_nhot[nbatch] = bw_hot;
+                pm_ncold[nbatch] = bw_cold;
+                pm_cold[nbatch] = ahead_batch.cold_lo;
+            }
+            nbatch++;
+            for (uint32_t k = sites_before; k < ahead_batch.nsites && qt < 256; k++) {
+                const HvAheadSite *s = &ahead_batch.sites[k];
+                if (!s->same_page) continue;
+                uint64_t nkva = s->target;
+                uint64_t nva = (uint64_t)((int64_t)nkva + slide);
+                if ((nva & 3) || nva < safe_va_lo || nva >= safe_va_hi ||
+                    nva == m->stop_pc || nva == m->stop_pc2 || nkva == m->stop_pc || nkva == m->stop_pc2)
+                    continue;
+                int dup = 0;
+                for (int j2 = 0; j2 < nbatch; j2++)
+                    if (batch_blocks[j2].va == nkva) { dup = 1; break; }
+                if (!dup && !ahead_queue_has(q, qt, nkva)) q[qt++] = nkva;
+            }
+        }
+        if (m->stats_interval) {
+            m->stats.translate_ticks += mach_absolute_time() - t0;
+            m->stats.translated_insns += insns_total;
+        }
+        if (mask_code) {
+            __atomic_fetch_or(&ram->code_mask[pg], code_bits, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&ram->code_spared[pg], 0, __ATOMIC_RELAXED);
+        }
+        int raced = (mask_code && (ws0 != we0 || __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_SEQ_CST) != ws0)) ||
+                    __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen;
+        if (raced) {
+            hv_translate_batch_rollback(m, &ahead_batch);
+            if (m->stats_interval) m->stats.code_reads_raced++;
+            ahead_max = 0;
+            goto retry_lookup;
+        }
+        if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST)) {
+            hv_translate_batch_rollback(m, &ahead_batch);
+            want = 0;
+            goto flush_unlocked;
+        }
+        hv_translate_batch_chain_and_finish(m, &ahead_batch, batch_blocks, nbatch, batch_blocks[0].maker);
+        if (pthread_mutex_trylock(&m->tr_mu) != 0) {
+            uint64_t w0 = m->stats_interval ? mach_absolute_time() : 0;
+            pthread_mutex_lock(&m->tr_mu);
+            if (m->stats_interval) {
+                m->stats.tr_waits++;
+                m->stats.tr_wait_ticks += mach_absolute_time() - w0;
+            }
+        }
+        if (m->flush_pending) {
+            pthread_mutex_unlock(&m->tr_mu);
+            hv_translate_batch_rollback(m, &ahead_batch);
+            want = 0;
+            goto flush_unlocked;
+        }
+        if (__atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen) {
+            pthread_mutex_unlock(&m->tr_mu);
+            hv_translate_batch_rollback(m, &ahead_batch);
+            ahead_max = 0;
+            goto retry_lookup;
+        }
+        b = find(m, h, kva, pa, flags, gen);
+        if (b) {
+            pthread_mutex_unlock(&m->tr_mu);
+            hv_translate_batch_rollback(m, &ahead_batch);
+            hv_note_ahead_used(m, b);
+            jc[j].va = va, jc[j].b = b;
+            return b;
+        }
+        if ((uint32_t)m->nblocks + (uint32_t)nbatch > m->max_blocks) {
+            m->stats.flush_full++;
+            want = 1;
+            hv_translate_batch_rollback(m, &ahead_batch);
+            goto flush;
+        }
+        uint32_t seq = __atomic_add_fetch(&m->code_seq, 1, __ATOMIC_RELEASE);
+        HvBlock *b0_pub = NULL;
+        int pub_mask[1 + HV_AHEAD_MAX];
+        for (int bi = nbatch - 1; bi >= 0; bi--) {
+            HvBlock *nbp = &batch_blocks[bi];
+            uint32_t bh = hash_of(nbp->va, nbp->pa, nbp->flags);
+            if (bi > 0 && find(m, bh, nbp->va, nbp->pa, nbp->flags, gen)) {
+                pub_mask[bi] = 0;
+                continue;
+            }
+            HvBlock *dst_b = &m->blocks[m->nblocks];
+            *dst_b = *nbp;
+            dst_b->seq = seq;
+            dst_b->ahead = (uint8_t)(bi > 0);
+            m->nblocks++;
+            m->stats.translations++;
+            if (dst_b->keep) m->stats.kept++;
+            if (bi > 0 && m->stats_interval) m->stats.ahead_made++;
+            dst_b->next = m->hash[bh];
+            __atomic_store_n(&m->hash[bh], dst_b, __ATOMIC_RELEASE);
+            pub_mask[bi] = 1;
+            if (bi == 0) b0_pub = dst_b;
+        }
+        if (m->stats_interval) {
+            m->stats.translated_words += m->seg_used + m->keep_used - used0;
+            m->stats.words_hot += hot_w;
+            m->stats.words_cold += cold_w;
+            uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 38);
+            uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 38);
+            if (seen_va[hv >> 6] >> (hv & 63) & 1) m->stats.retrans_va++;
+            int seen_before = seen_vapa[hp >> 6] >> (hp & 63) & 1;
+            if (seen_before) m->stats.retrans_vapa++;
+            seen_va[hv >> 6] |= 1ull << (hv & 63);
+            seen_vapa[hp >> 6] |= 1ull << (hp & 63);
+            uint32_t hq = (uint32_t)(((pa >> 2) ^ (uint64_t)flags << 50) * 0xc2b2ae3d27d4eb4full >> 38);
+            if (seen_pa[hq >> 6] >> (hq & 63) & 1) {
+                m->stats.retrans_pa++;
+                m->stats.retrans_pa_at[(va >> 55) & 1 ? 0 : va >= 0x180000000ull && va < 0x400000000ull ? 1 : 2]++;
+            }
+            seen_pa[hq >> 6] |= 1ull << (hq & 63);
+            uint32_t d = dropped_hash(kva, pa, flags);
+            int where = (va >> 55) & 1 ? 0 : va >= 0x180000000ull && va < 0x400000000ull ? 1 : 2;
+            int was_dropped = (dropped[0][d >> 6] | dropped[1][d >> 6]) >> (d & 63) & 1;
+            if (stale || was_dropped || seen_before) m->stats.retrans_cause[where][stale ? 0 : was_dropped ? 1 : 2]++;
+        }
+        pthread_mutex_unlock(&m->tr_mu);
+        jc[j].va = va, jc[j].b = b0_pub;
+        if (do_pm) {
+            for (int bi = 0; bi < nbatch; bi++) {
+                if (!pub_mask[bi]) continue;
+                hv_translate_perfmap_note(m, &batch_blocks[bi], pm_hot[bi], pm_nhot[bi],
+                                          hv_knob[HV_K_TEST2] ? NULL : pm_cold[bi],
+                                          hv_knob[HV_K_TEST2] ? 0 : pm_ncold[bi]);
+                if (hv_knob[HV_K_PERFMAP] >= 2) {
+                    const uint32_t *tcode = (const uint32_t *)((const uint8_t *)code + (int64_t)((uint64_t)((int64_t)batch_blocks[bi].va + slide) - va));
+                    hv_perfmap_insns(batch_blocks[bi].va, tcode, batch_blocks[bi].ninsns);
+                }
+            }
+        }
+        block_dump(b0_pub, code);
+        return b0_pub;
     }
-    nb.keep = ((flags & HV_BLOCK_EL1) || hot_sr) && m->keep_end > m->keep_base; /* kernel + hot dyld shared cache */
+
+    /* Translate without the lock, into this thread's buffer... */
+    HvBlock nb = {.va = kva, .pa = pa, .flags = flags, .gen = gen, .ram = (uint8_t)(ram - m->ram + 1), .pg = (uint32_t)pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE),
+                  .shared = (uint8_t)shared, .keep = (uint8_t)keep};
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
     if (hv_translate_emit(m, &nb, code, avail) != 0) {
         want = 1;
@@ -492,6 +750,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b = find(m, h, kva, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
     if (b) {
         pthread_mutex_unlock(&m->tr_mu);
+        hv_note_ahead_used(m, b);
         jc[j].va = va, jc[j].b = b;
         return b;
     }
@@ -534,6 +793,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     b->next = m->hash[h];
     __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&m->tr_mu);
+    if (b->gen == gen) jc[j].va = va, jc[j].b = b;
     return b;
 flush_unlocked:
     pthread_mutex_lock(&m->tr_mu);
@@ -857,7 +1117,7 @@ static void degroup_group_site(HvCpu *cpu, HvColdSite *site, uint64_t actual_pc)
                     };
                 }
                 hv_jit_write(&m->jit, b_site, &br, 4); /* single-word B; cross-CPU isb parity with chain_site() */
-                hv_jit_finish(&m->jit, b_site, 1);
+                hv_jit_finish_m(m, b_site, 1);
                 patched = 1;
             }
         }
@@ -928,13 +1188,21 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
     switch (info->op) {
-    case HV_OP_MEM:
+    case HV_OP_MEM: {
         cpu->m->stat_slow_mem++;
         if (cpu->m->stats_interval) { /* --stats: which kinds of access take the slow path */
             HvMemOp op;
             if (hv_mem_decode(info->insn, &op) == 0 && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
         }
-        return hv_mem_emulate(cpu, info->insn, info->pc);
+        uint64_t smc0 = cpu->pc_state ? cpu->pc_state->smc_seq : 0;
+        uint32_t r = hv_mem_emulate(cpu, info->insn, info->pc);
+        if (!r && cpu->pc_state && cpu->pc_state->smc_seq != smc0) {
+            cpu->pc = info->pc + 4;
+            cpu->exit_reason = HV_EXIT_BRANCH;
+            return 1;
+        }
+        return r;
+    }
     case HV_OP_GROUP_MEM: {
         HvMachine *m = cpu->m;
         HvColdSite *site = NULL;
@@ -980,9 +1248,11 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     case HV_OP_MSR:
         return hv_sysreg_msr(cpu, info->insn, info->pc);
     case HV_OP_SYS: {
+        uint64_t smc0 = cpu->pc_state ? cpu->pc_state->smc_seq : 0;
         uint32_t r = hv_sysreg_sys(cpu, info->insn, info->pc);
-        if (!r && ((info->insn >> 12) & 0xf) == 8 && tlbi_may_hit(cpu, info->insn, info->pc)) {
+        if (!r && ((cpu->pc_state && cpu->pc_state->smc_seq != smc0) || (((info->insn >> 12) & 0xf) == 8 && tlbi_may_hit(cpu, info->insn, info->pc)))) {
             cpu->pc = info->pc + 4; /* the block carries on otherwise: leave, to fetch the rest anew */
+            cpu->exit_reason = HV_EXIT_BRANCH;
             return 1;
         }
         return r;
@@ -1352,6 +1622,10 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s; exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n", RATE(wfe_waits),
                 RATE(chained_early), RATE(fast_resumes));
+        fprintf(stderr, "  miss path: misses %.0f/s, cache cleans %.0f/s, ahead made %.0f/s (used %llu/%llu = %.1f%%)\n",
+                RATE(lookup_misses), RATE(cache_cleans), RATE(ahead_made),
+                (unsigned long long)s->ahead_used, (unsigned long long)s->ahead_made,
+                s->ahead_made ? 100.0 * (double)s->ahead_used / (double)s->ahead_made : 0.0);
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, page entries back %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
@@ -1410,7 +1684,7 @@ static void print_stats(HvCpu *cpu, int force) {
    jump gets a block that just wrote its own page back to the dispatcher. */
 /* Point a chained slot's B at its block: straight there when in reach (128 MB), else at the far jump before the
    stub, which goes through the slot (set already). Returns the site. */
-static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_far) {
+static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_far, int do_finish) {
     if (used_far) *used_far = 0;
     uint32_t *site = hv_jit_at(m, m->slot_site[idx]), *stub = hv_jit_at(m, m->slot_stub[idx]);
     if (!site) return NULL;
@@ -1426,7 +1700,7 @@ static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_fa
             hv_jit_write(&m->jit, far, &fw[0], 4);
             hv_jit_write(&m->jit, far + 1, &fw[1], 4);
             hv_jit_write(&m->jit, far + 2, &fw[2], 4);
-            hv_jit_finish(&m->jit, far, HV_CHAIN_FAR_ADRP_WORDS);
+            hv_jit_finish_m(m, far, HV_CHAIN_FAR_ADRP_WORDS);
             off = foff;
             if (used_far) *used_far = 1;
         } else {
@@ -1436,7 +1710,7 @@ static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_fa
     }
     uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
     hv_jit_write(&m->jit, site, &insn, 4);
-    hv_jit_finish(&m->jit, site, 1);
+    if (do_finish) hv_jit_finish_m(m, site, 1);
     return site;
 }
 
@@ -1465,7 +1739,8 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         bram->xhead[b->pg] = idx + 1;
         m->nxchained++;
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-        chain_site(m, idx, b, NULL);
+        chain_site(m, idx, b, NULL, 1);
+        hv_note_ahead_used(m, b);
         m->stats.chained++;
         if (m->stats_interval) m->stats.xchained++;
         pthread_mutex_unlock(&m->tr_mu);
@@ -1479,8 +1754,9 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         return;
     /* And the stub's B: a direct branch, no load. */
     int used_far = 0;
-    uint32_t *site = chain_site(m, idx, b, &used_far);
+    uint32_t *site = chain_site(m, idx, b, &used_far, 0);
     uint32_t *cond = hv_jit_at(m, m->slot_cond[idx]);
+    int wrote_cond = 0;
     if (cond && site) { /* the conditional branch to that stub, too: to where the B goes */
         uint32_t insn = *cond, *stub = hv_jit_at(m, m->slot_stub[idx]);
         int ok = hv_branch_retarget(&insn, b->code - cond);
@@ -1493,9 +1769,17 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         }
         if (ok) {
             hv_jit_write(&m->jit, cond, &insn, 4);
-            hv_jit_finish(&m->jit, cond, 1);
+            wrote_cond = 1;
         }
     }
+    if (site && wrote_cond) {
+        uint32_t *starts[2] = {site, cond};
+        size_t lens[2] = {1, 1};
+        hv_jit_finish_ranges_m(m, starts, lens, 2);
+    } else if (site) {
+        hv_jit_finish_m(m, site, 1);
+    }
+    hv_note_ahead_used(m, b);
     m->stats.chained++;
 }
 
