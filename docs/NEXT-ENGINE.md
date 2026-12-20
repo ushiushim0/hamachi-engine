@@ -127,3 +127,23 @@ process loads only one of them.
   rebuild releases and because the GPL source we publish should hold them.
 - The Rust work (hayate crates, henge's rcpu bridge) is still uncommitted in the v0.2.0 trees;
   it is to be put on an archive branch.
+
+## Hiramasa (0.2.0): work log
+
+Codename Hiramasa, decided 2026-12-20: 0.2.0-beta next, then 0.2.0. Development builds call themselves "0.2.0 dev-beta (Hiramasa)".
+
+**The measure: opening apps** (2026-12-20). A script in the Mac opens Calculator, TextEdit, System Settings and Activity Monitor and takes the seconds until the
+window is there. Settings are switched live in one boot, in the order A B B A, 3 rounds each, the first round of each left out (the switch empties the code
+region). Sums of the four means are 13-20 s; one pair of runs is good to about 10 %, so repeat anything closer than that.
+
+| switch | off | on | |
+|---|---|---|---|
+| HV_COLD_SMALL (cold parts in side tables) | 16.4 s | 13.7 s | -16 %, 4 values an app; to be repeated |
+| HV_AFFINITY=1 / 2 (guest CPUs off the two fastest cores) | 17.8 s | 19.9 / 19.5 s | slower: the six other cores clock higher (2.7-2.9 against 2.0-2.6 GHz) but do less a cycle (IPC 0.95-1.14 against 1.25-1.57) |
+| HV_AFFINITY=3 (guest CPUs 0 and 1 on the two fastest) | 17.8 s | 16.4 s | within the noise; left at 0 |
+
+The guest's CPU threads wander between the two clusters (no shared L2) every few seconds.
+
+**The hot tier** (HV_HOT_TIER, branch hiramasa-hot, docs/HOT-TIER.md there): the blocks that run most are translated again into one dense region. First boot on
+2026-12-20: macOS 27.2 reaches the login window in 16 s (20 s without it; one run each) and logs in. It held only 1,410 blocks, 0.4 MB, as a build saw just the last
+~2,000 samples; being changed to collect all the time.

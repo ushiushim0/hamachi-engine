@@ -26,6 +26,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,9 +54,58 @@ static int ncpu_tids;
 static volatile int enabled = 1;
 static int started;
 
+/* Which of the phone's cores run the guest's CPUs. Left to the kernel, the threads wander every few seconds between the two
+   fastest cores and the rest, which share no L2 cache (Snapdragon 8 Elite), and translated code needs a lot of it.
+   HV_AFFINITY (also a knob of the running Mac, without a flush):
+   0 anywhere; 1 the cores below the fastest kind, whichever; 2 the same, a core each; 3 guest CPUs 0 and 1 on the fastest
+   kind, the others below; 4 as 3, a core each. */
+static int affinity = -1;
+
+static void place(int i) {
+    int n = (int)sysconf(_SC_NPROCESSORS_CONF), freq[64] = {0}, top = 0, fast[64], slow[64], nf = 0, ns = 0;
+    if (n > 64) n = 64;
+    for (int c = 0; c < n; c++) {
+        char p[96];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+        FILE *f = fopen(p, "r");
+        if (f) {
+            if (fscanf(f, "%d", &freq[c]) != 1) freq[c] = 0;
+            fclose(f);
+        }
+        if (freq[c] > top) top = freq[c];
+    }
+    for (int c = 0; c < n; c++)
+        if (freq[c] == top) fast[nf++] = c;
+        else slow[ns++] = c;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int on_fast = affinity >= 3 && i < nf && i < 2, one = affinity == 2 || affinity == 4;
+    const int *l = on_fast ? fast : slow;
+    int k = on_fast ? nf : ns, j = affinity == 4 && !on_fast ? i - (nf < 2 ? nf : 2) : i;
+    if (affinity <= 0 || !ns) {
+        for (int c = 0; c < n; c++) CPU_SET(c, &set);
+    } else if (one) CPU_SET(l[j % k], &set);
+    else
+        for (int c = 0; c < k; c++) CPU_SET(l[c], &set);
+    int r = sched_setaffinity(cpu_tids[i], sizeof set, &set);
+    fprintf(stderr, "hayate: guest CPU %d (thread %d): affinity %d, %d fast and %d other cores%s\n", i, cpu_tids[i], affinity, nf, ns,
+            r ? ": refused" : "");
+}
+
 void hv_adpf_add_self(void) {
     pthread_mutex_lock(&lock);
-    if (ncpu_tids < (int)(sizeof cpu_tids / sizeof *cpu_tids)) cpu_tids[ncpu_tids++] = gettid();
+    if (ncpu_tids < (int)(sizeof cpu_tids / sizeof *cpu_tids)) {
+        cpu_tids[ncpu_tids++] = gettid();
+        if (affinity < 0) affinity = getenv("HV_AFFINITY") ? atoi(getenv("HV_AFFINITY")) : 0;
+        if (affinity > 0) place(ncpu_tids - 1);
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+void hv_affinity_set(int mode) {
+    pthread_mutex_lock(&lock);
+    affinity = mode;
+    for (int i = 0; i < ncpu_tids; i++) place(i);
     pthread_mutex_unlock(&lock);
 }
 

@@ -322,6 +322,7 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_knob(JNIEnv *env, jclass c
     const char *name = (*env)->GetStringUTFChars(env, jname, NULL);
     int r = 0;
     if (name && !strcmp(name, "HV_ADPF")) hv_adpf_set(value), r = 1; /* not the translator's: nothing to flush */
+    else if (name && !strcmp(name, "HV_AFFINITY")) hv_affinity_set(value), r = 1;
     else if (name && !strcmp(name, "HV_BALLOON")) { /* MB the guest should hand back (the device: HV_BALLOON set at boot) */
         HvVirtioBalloon *b = hv_vm_board()->balloon;
         if (b && value >= 0) {
