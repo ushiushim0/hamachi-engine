@@ -419,7 +419,7 @@ static void put_ijc_jump(Emit *e, int check) {
 /* A direct branch to another page through hv_xjump_thunk (the cache lookup in
    one shared copy): a BR, so the CPU's own stack of return addresses gets nothing it
    would use on the guest's next return. check: test exit_req first. */
-static void put_xjump(Emit *e, uint64_t target, int check) {
+static void put_xjump(Emit *e, uint64_t target, int check, int refill) {
     if (e->no_ijc) {
         put_lit(e, 15, target);
         put_slide(e, 15, 6);
@@ -431,7 +431,7 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
         HvColdSite cs = {
             .info = {0, 0, 0},
             .join_off = (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0),
-            .retry_off = 0,
+            .retry_off = (uint32_t)refill,
             .recheck_off = (uint32_t)tm,
             .meta = (uint32_t)(tm >> 32),
         };
@@ -445,7 +445,7 @@ static void put_xjump(Emit *e, uint64_t target, int check) {
     put(e, LDR_X(15, 28, HV_CPU_XJUMP_THUNK));
     put(e, BR_X(15));
     put(e, (e->flags & 0x7fffffffu) | (check ? 1u << 31 : 0));
-    put(e, 0);
+    put(e, (uint32_t)refill);
     put(e, (uint32_t)slide_mark(e, target));
     put(e, (uint32_t)(slide_mark(e, target) >> 32));
 }
@@ -535,7 +535,7 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
-        if (!same_page && use_xjump()) put_xjump(e, target, check);
+        if (!same_page && use_xjump()) put_xjump(e, target, check, 0);
         else {
             put_lit(e, 15, target);
             put_slide(e, 15, 6);
@@ -620,7 +620,8 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     }
     if (xa) {
         link_here(e, to_miss, p0);
-        if (use_xjump()) put_xjump(e, target, 0); /* exit_req was checked above if it had to be */
+        if (use_xjump()) /* exit_req was checked above if it had to be */
+            put_xjump(e, target, 0, hv_knob[HV_K_XREFILL] && hv_tlb_tmajor && !(e->flags & HV_BLOCK_EL1));
         else {
             put_lit(e, 15, target);
             put_ijc_jump(e, 0);

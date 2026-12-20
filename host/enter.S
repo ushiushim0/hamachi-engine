@@ -40,6 +40,7 @@
 #define CPU_RET_MISS_THUNK 0x568
 #define CPU_IJC_MISS_THUNK 0x570
 #define CPU_JIT_BASE 0x578
+#define CPU_TLB 0x580
 #define IJC_BITS 18
 #define OP_GROUP_MEM 13
 
@@ -356,7 +357,7 @@ _hv_ijc_thunk:
 // hv_xjump_thunk: a direct branch to another page that is not chained, looked
 // up in the indirect-branch cache here instead of in the block (one copy of the
 // lookup for all of them). x7 = the site's data: .word flags (bit 31: check
-// exit_req first), .word 0, .quad the target VA. x30 is still the guest's. A
+// exit_req first), .word refill, .quad the target VA. x30 is still the guest's. A
 // cache miss tries hv_ijc_resolve, then leaves for the dispatcher.
 _hv_xjump_thunk:
     ldr w15, [x7]
@@ -364,7 +365,23 @@ _hv_xjump_thunk:
     ldr w6, [x28, #CPU_EXIT_REQ]
     cbnz w6, 3f
 2:  str x7, [x28, #CPU_REFILL_RET]
+    ldr w6, [x7, #4]
+    cbz w6, 4f
+    // HV_XREFILL: a chained user exit whose target page had no TLB entry. Process switches take them away and nothing
+    // brought them back, so the exit came here for good. If its slot is empty (not another page's), hv_ijc_resolve
+    // fills it, and from then on the chain is taken.
     ldr x7, [x7, #8]
+    ubfx x6, x7, #14, #14
+    add x6, x28, x6, lsl #5
+    ldr x15, [x6, #(CPU_TLB + 16)]        // exec_tag, table 0 (table-major)
+    eor x15, x15, #0x8080808080808080
+    cbnz x15, 7f
+    ldr x15, [x6, #CPU_TLB]               // read_tag: data may be in the slot
+    eor x15, x15, #0x8080808080808080
+    cbz x15, 1f
+7:  ldr x7, [x28, #CPU_REFILL_RET]
+    ldr w15, [x7]
+4:  ldr x7, [x7, #8]
     tbz x7, #0, 5f                // HV_SHARE: a shared block's target, canonical + 1
     ldr x6, [x28, #CPU_VDELTA]
     add x7, x7, x6

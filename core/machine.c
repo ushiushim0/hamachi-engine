@@ -27,7 +27,7 @@ static int init_rest(HvMachine *m);
 int hv_far_adrp;
 int hv_cold_small;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -53,6 +53,10 @@ static void knobs_init(void) {
     /* Short cold parts through shared code. Fold7 2026-12-20, four apps opened three times from one saved desktop: 49.6 s
        against 51.6 s (means of 6 runs each), 3 % fewer cycles. */
     if (!getenv("HV_COLD_SMALL")) hv_knob[HV_K_COLD_SMALL] = 1;
+    /* A chained user exit whose target page lost its TLB entry brings it back (hv_xjump_thunk) instead of looking the block
+       up for good: up to 18 million lookups a second on the Fold7 (2026-12-21), 80-95 % of them for that. Same measure: 45.3 s
+       against 47.0 s, 5 % fewer cycles (3 runs each, every one with it better than every one without). */
+    if (!getenv("HV_XREFILL")) hv_knob[HV_K_XREFILL] = 1;
 #ifdef __ANDROID__
     /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
     if (getenv("HV_TIMESCALE") && atoi(getenv("HV_TIMESCALE")) > 0) hv_android_cnt_mult = hv_android_cnt_mult / 100 * (uint64_t)atoi(getenv("HV_TIMESCALE"));
