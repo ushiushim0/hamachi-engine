@@ -1060,6 +1060,17 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         walk_end(cpu);
         if (w.fsc || e->exec_tag != hv_exec_key(va & ~(uint64_t)PAGE_MASK, e->addend)) FAIL(2);
         if (m->stats_interval) m->stats.light_walks++;
+        /* HV_XREFILL: a chained exit may have come only for this entry; the branch cache still knows the target then. In
+           the shared region only: elsewhere the cached entry may be a shared block's, which wants its tag in x15. */
+        if (!kernel && (va - 0x180000000ull) < 0x100000000ull) {
+            uint64_t tag = va ^ cpu->ijc_salt[0];
+            const uint64_t *ent = pcs->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+            int way = ent[0] == tag ? 0 : ent[2] == tag ? 2 : -1;
+            if (way >= 0) {
+                if (m->stats_interval) m->stats.light_tags++;
+                return (void *)(uintptr_t)ent[way + 1];
+            }
+        }
     }
     const uint8_t *host = (const uint8_t *)(uintptr_t)(va + (uint64_t)e->addend);
     HvRam *ram = ram_of_host(m, host);
