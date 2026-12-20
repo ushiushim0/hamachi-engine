@@ -49,7 +49,7 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_MSR, OOL_GROUP, OOL_IRQ };
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -1616,7 +1616,7 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
             put(e, LDR_X(7, 28, HV_CPU_LINES_PTR));
             put(e, LDR_X(7, 7, 0));                                                  /* irq and fiq lines */
             put(e, CBNZ_X(7));
-            put_ool(e, (Ool){.kind = OOL_EXIT, .pc = pc + 4});
+            put_ool(e, (Ool){.kind = OOL_IRQ, .pc = pc + 4});
         }
         return 1;
     }
@@ -2260,13 +2260,18 @@ static void emit_ool(Emit *e) {
         unspill(e, o->restore, o->nrestore);
         if (o->kind == OOL_EXIT) {
             e->cur_pc = o->site;
-            put_branch_exit(e, o->pc, o->plain); /* branches, and exits for interrupts let through */
+            put_branch_exit(e, o->pc, o->plain);
             /* With nothing to do on the way, chaining can take the hot part's own branch there:
                a taken branch that goes where it means to, like the guest's, in place of two. */
             if (e->site_direct && !o->nrestore && !from_cold && (e->flat || (e->hot[site_at] & 0x7e000000) != 0x36000000)) {
                 e->site[e->nsite - 1].has_cond = 1;
                 e->site[e->nsite - 1].cond_at = site_at;
             }
+        } else if (o->kind == OOL_IRQ) {
+            /* An interrupt let through: always the dispatcher, which takes it. Never a chained exit: once the code after
+               the write has a block (the interrupt's return makes one), the exit would go straight there and the
+               interrupt would wait for some later exit (the idle loop then spun: WFI returns at once while a line is up). */
+            put_exit(e, o->pc);
         } else if (o->kind == OOL_MSR) {
             put_helper(e, o->pc, o->insn, HV_OP_MSR);
             put_exit(e, o->pc + 4);
