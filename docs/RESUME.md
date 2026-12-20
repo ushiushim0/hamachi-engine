@@ -48,3 +48,14 @@ Alternative without 3: none found that keeps the windows.
 ## Hardware virtualization on this phone (asked by the user)
 `/apex/com.android.virt/bin/vm info`: "Only protected VMs are supported", OS list microdroid only, no /dev/kvm; /dev/gunyah refused to the app and to adb by SELinux. MANAGE_/USE_CUSTOM_VIRTUAL_MACHINE
 can be granted over adb, but lead to that same service. Protected means the host cannot see the guest's memory, which our graphics and devices need.
+
+## State of the work (2026-12-20)
+
+Works on the Fold7 with macOS 27.2 on a throw-away disk (`HV_DISK_OVERLAY=1`): saved, the app killed, resumed in a new process, used (keyboard, Terminal, internet, clock right), saved and resumed a
+second time; the screen before and after is the same picture. 3.4 GB: 2.3-2.9 s to save, 2.1-2.9 s to read back, the desktop 3-4 s after the app starts.
+
+- CPUs, devices, memory, disk identity: host/state.c. The GPU's part: hayate crates/hayate-pvg/src/state.rs (display surfaces into their guest pages; 7 textures and heaps of 1 MB in all; up to 377 released functions, 3 MB).
+- Switches, testing only: HV_STATE=<file>, knob HV_STATE_SAVE=1, HV_STATE_LOAD=1. A state that does not fit is refused and macOS starts as always (seen once, by a bug since fixed).
+
+Not done: the real disk (a state must never be used after the disk went on); sound playing while saved; Ventura; the engine's build id in the header is a constant, so a state of an older engine is not refused yet; left-over .tmp and
+.consumed files; the state holds the guest's memory unencrypted, in the app's private folder; the app's side (when to save, the button, telling the user).
