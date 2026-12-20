@@ -55,6 +55,7 @@ void hv_pvg_lite_set_size_mm(uint32_t width_mm, uint32_t height_mm);
 void hv_pvg_lite_resize(HvPvgLite *p, uint32_t width, uint32_t height, uint32_t width_mm, uint32_t height_mm);
 
 HvPvgMetal *hv_pvg_lite_get_metal(HvPvgLite *p);
+HvPvgMetal *hv_pvg_lite_start_metal(HvPvgLite *p); /* made now if it is not yet (a resume) */
 void hv_pvg_lite_quiesce(HvPvgLite *p);
 int hv_pvg_lite_save(HvPvgLite *p, HvStateBuf *b);
 int hv_pvg_lite_load(HvPvgLite *p, HvStateReader *r, int dry_run);

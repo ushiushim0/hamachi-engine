@@ -689,6 +689,18 @@ void hv_pvg_lite_command(HvPvgLite *p, const uint32_t *cmd, uint32_t len) {
     }
 }
 
+/* The GPU's set-up takes a while: done outside layer_lock, which the UI thread takes to hand over its surface
+   (only the device channel's CPU, under the device lock, or a resume before any CPU runs, gets here). */
+static void start_metal(HvPvgLite *p) {
+    if (p->metal_tried) return;
+    p->metal_tried = 1;
+    HvPvgMetal *metal = getenv("HV_PVG_NO_METAL") ? NULL : hv_pvg_metal_create(p);
+    os_unfair_lock_lock(&p->layer_lock);
+    if (metal && p->layer_set) hv_pvg_metal_set_layer(metal, (void *)p->layer);
+    atomic_store_explicit(&p->metal, metal, memory_order_release);
+    os_unfair_lock_unlock(&p->layer_lock);
+}
+
 static void do_channel(HvPvgLite *p, uint32_t ch) {
     uint64_t root = (uint64_t)reg(p, 0x101c) << 14, buf = (uint64_t)reg(p, 0x1030) << 14;
     if (!root || !buf || !ch) return;
@@ -725,16 +737,7 @@ static void do_channel(HvPvgLite *p, uint32_t ch) {
                 fprintf(stderr, "trace: dev ch %u op %x len %u stamp %x sub %x args %x %x %x %x %x %x %x %x\n", ch, hdr[0], hdr[1], hdr[2], p->submitted[ch], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
             }
         }
-        if (!p->metal_tried) {
-            /* the GPU's set-up takes a while: done outside layer_lock, which the UI thread takes
-               to hand over its surface (only this channel's CPU, under the device lock, gets here) */
-            p->metal_tried = 1;
-            HvPvgMetal *metal = getenv("HV_PVG_NO_METAL") ? NULL : hv_pvg_metal_create(p);
-            os_unfair_lock_lock(&p->layer_lock);
-            if (metal && p->layer_set) hv_pvg_metal_set_layer(metal, (void *)p->layer);
-            atomic_store_explicit(&p->metal, metal, memory_order_release);
-            os_unfair_lock_unlock(&p->layer_lock);
-        }
+        start_metal(p);
         int blocked = 0;
         for (uint32_t k = 0; p->metal && k < hdr[0] >> 16 && !blocked; k++) {
             /* {channel, stamp}, as many as bits 31..16 say: this waits for that channel's
@@ -934,6 +937,12 @@ __attribute__((weak)) int hv_pvg_metal_load(HvPvgMetal *m, const uint8_t *buf, s
 void hv_pvg_lite_get_mode(uint32_t *width, uint32_t *height) {
     if (width) *width = display_w;
     if (height) *height = display_h;
+}
+
+HvPvgMetal *hv_pvg_lite_start_metal(HvPvgLite *p) {
+    if (!p) return NULL;
+    start_metal(p);
+    return hv_pvg_lite_get_metal(p);
 }
 
 HvPvgMetal *hv_pvg_lite_get_metal(HvPvgLite *p) {

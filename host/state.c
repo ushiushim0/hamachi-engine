@@ -8,9 +8,17 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <linux/falloc.h>
+#include <sys/auxv.h>
+#ifdef __aarch64__
+#include <asm/hwcap.h>
+#endif
+#endif
+#ifdef __aarch64__
+#include <arm_neon.h>
 #endif
 
 #include "dispatch.h"
@@ -34,7 +42,7 @@
 #define HV_STATE_SEC_NAME    16
 #define HV_STATE_DISK_BLOCKS 16u
 #define HV_STATE_DISK_BSIZE  4096u
-#define HV_STATE_MAX_SEC     (64u << 20)
+#define HV_STATE_MAX_SEC     (1088ull << 20) /* the GPU's part and 64 MB */
 #define HV_STATE_MAX_TABLE   (64u << 20)
 #define HV_STATE_MAX_METAL   (1024ull << 20)
 
@@ -74,7 +82,37 @@ static inline uint32_t rotr32(uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
 }
 
-static void sha256_block(Sha256Ctx *c, const uint8_t b[64]) {
+#if defined(__aarch64__)
+/* With the CPU's SHA-256 instructions (every phone this runs on has them): gigabytes of guest memory are checked. */
+__attribute__((target("sha2"))) static void sha256_blocks_hw(Sha256Ctx *c, const uint8_t *p, size_t n) {
+    uint32x4_t s0 = vld1q_u32(c->h), s1 = vld1q_u32(c->h + 4);
+    for (; n; n--, p += 64) {
+        uint32x4_t m[4], a = s0, e = s1;
+        for (int i = 0; i < 4; i++) m[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + i * 16)));
+        for (int i = 0; i < 16; i++) {
+            uint32x4_t wk = vaddq_u32(m[i & 3], vld1q_u32(sha256_k + i * 4));
+            if (i < 12) m[i & 3] = vsha256su1q_u32(vsha256su0q_u32(m[i & 3], m[(i + 1) & 3]), m[(i + 2) & 3], m[(i + 3) & 3]);
+            uint32x4_t t = a;
+            a = vsha256hq_u32(a, e, wk);
+            e = vsha256h2q_u32(e, t, wk);
+        }
+        s0 = vaddq_u32(s0, a);
+        s1 = vaddq_u32(s1, e);
+    }
+    vst1q_u32(c->h, s0);
+    vst1q_u32(c->h + 4, s1);
+}
+
+static int sha256_hw(void) {
+#if defined(__linux__)
+    return (getauxval(AT_HWCAP) & HWCAP_SHA2) != 0;
+#else
+    return 1;
+#endif
+}
+#endif
+
+static void sha256_block_soft(Sha256Ctx *c, const uint8_t b[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; i++) {
         w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
@@ -101,6 +139,16 @@ static void sha256_block(Sha256Ctx *c, const uint8_t b[64]) {
     c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
 }
 
+static void sha256_blocks(Sha256Ctx *c, const uint8_t *p, size_t n) {
+#if defined(__aarch64__)
+    if (sha256_hw()) {
+        sha256_blocks_hw(c, p, n);
+        return;
+    }
+#endif
+    for (; n; n--, p += 64) sha256_block_soft(c, p);
+}
+
 static void sha256_init(Sha256Ctx *c) {
     c->h[0] = 0x6a09e667u; c->h[1] = 0xbb67ae85u; c->h[2] = 0x3c6ef372u; c->h[3] = 0xa54ff53au;
     c->h[4] = 0x510e527fu; c->h[5] = 0x9b05688cu; c->h[6] = 0x1f83d9abu; c->h[7] = 0x5be0cd19u;
@@ -112,6 +160,13 @@ static void sha256_update(Sha256Ctx *c, const void *data, size_t len) {
     const uint8_t *p = data;
     c->total += len;
     while (len) {
+        if (!c->used && len >= 64) {
+            size_t n = len / 64;
+            sha256_blocks(c, p, n);
+            p += n * 64;
+            len -= n * 64;
+            continue;
+        }
         size_t take = 64 - c->used;
         if (take > len) take = len;
         memcpy(c->buf + c->used, p, take);
@@ -119,7 +174,7 @@ static void sha256_update(Sha256Ctx *c, const void *data, size_t len) {
         p += take;
         len -= take;
         if (c->used == 64) {
-            sha256_block(c, c->buf);
+            sha256_blocks(c, c->buf, 1);
             c->used = 0;
         }
     }
@@ -135,7 +190,7 @@ static void sha256_final(Sha256Ctx *c, uint8_t out[32]) {
     for (int i = 0; i < 8; i++) len_be[7 - i] = (uint8_t)((bits >> (i * 8)) & 0xffu);
     /* sha256_update adds to total, so write directly into buf and process. */
     memcpy(c->buf + 56, len_be, 8);
-    sha256_block(c, c->buf);
+    sha256_blocks(c, c->buf, 1);
     for (int i = 0; i < 8; i++) {
         out[i * 4 + 0] = (uint8_t)((c->h[i] >> 24) & 0xffu);
         out[i * 4 + 1] = (uint8_t)((c->h[i] >> 16) & 0xffu);
@@ -695,11 +750,10 @@ static int load_sec_pvg(HvVmapple *b, HvStateReader *r, int dry) {
 static int load_sec_metal(HvVmapple *b, HvStateReader *r, int dry) {
     size_t len = r->len - r->pos;
     if (len > HV_STATE_MAX_METAL) return -1;
-    HvPvgMetal *metal = b->pvg ? hv_pvg_lite_get_metal(b->pvg) : NULL;
-    if (len > 0 && !metal) return -1;
     const uint8_t *ptr = r->data + r->pos;
     if (hv_sread_bytes(r, NULL, len) != 0) return -1;
-    if (!dry && len > 0) return hv_pvg_metal_load(metal, ptr, len);
+    /* Without a GPU here the guest goes on as one whose screen is not drawn. */
+    if (!dry && len > 0) return hv_pvg_metal_load(b->pvg ? hv_pvg_lite_start_metal(b->pvg) : NULL, ptr, len);
     return 0;
 }
 
@@ -1220,6 +1274,12 @@ static int read_aligned_blob(int fd, uint8_t **out_data, size_t len, uint64_t of
     return 0;
 }
 
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000u + (uint64_t)t.tv_nsec / 1000000u;
+}
+
 /* ---- Public API ---- */
 
 int hv_state_save(HvVmapple *b, const char *path) {
@@ -1244,7 +1304,9 @@ int hv_state_save(HvVmapple *b, const char *path) {
     memset(&ctx, 0, sizeof ctx);
     pthread_mutex_init(&ctx.mu, NULL);
 
+    uint64_t t0 = now_ms();
     quiesce_machine(b);
+    uint64_t t1 = now_ms();
 
     StateHeader hdr;
     memset(&hdr, 0, sizeof hdr);
@@ -1264,6 +1326,7 @@ int hv_state_save(HvVmapple *b, const char *path) {
     hdr.sections_off = HV_STATE_ALIGN;
     hdr.sections_len = (uint64_t)sec_buf.len;
 
+    uint64_t t2 = now_ms();
     if (build_data_bitmap(b, &data_bitmap) != 0) goto out;
 
     ctx.b = b;
@@ -1313,7 +1376,9 @@ int hv_state_save(HvVmapple *b, const char *path) {
     ctx.fd = fd;
     ctx.direct_used = direct_used;
 
+    uint64_t t3 = now_ms();
     if (run_ram_workers(&ctx, NULL, 1) != 0) goto out;
+    uint64_t t4 = now_ms();
     direct_used = ctx.direct_used;
 
     if (encode_ram_table(ctx.chunks, ctx.nchunks, ctx.runs, total_runs, &tbl_buf) != 0) goto out;
@@ -1348,6 +1413,9 @@ int hv_state_save(HvVmapple *b, const char *path) {
     }
 
     rc = 0;
+    fprintf(stderr, "hengevm: state: stopped in %llu ms, devices and GPU %llu, looked for pages in use %llu, %llu MB of memory written in %llu, the rest %llu\n",
+            (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(t3 - t2), (unsigned long long)(hdr.ram_data_len >> 20),
+            (unsigned long long)(t4 - t3), (unsigned long long)(now_ms() - t4));
 
 out:
     if (fd >= 0) close(fd);
@@ -1487,7 +1555,9 @@ int hv_state_load(HvVmapple *b, const char *path) {
     ctx.nchunks = hdr.ram_chunk_count;
     ctx.chunks = chunks;
     ctx.runs = runs;
+    uint64_t t0 = now_ms();
     if (run_ram_workers(&ctx, NULL, 2) != 0) goto out;
+    uint64_t t1 = now_ms();
 
     /* One-use-only commit point: rename away and fsync directory before mutating guest state. */
     if (rename(path, consumed_path) != 0) goto out;
@@ -1500,6 +1570,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     /* Pass 2: restore RAM chunks and keep zero/ballooned gaps as holes. */
     hv_virtio_snd_quiesce(b->snd);
     if (run_ram_workers(&ctx, NULL, 3) != 0) goto out;
+    uint64_t t2 = now_ms();
 
     /* Apply all device, CPU, ROM, clock, and optional GPU sections. */
     if (parse_and_process_sections(b, sec_data, (size_t)hdr.sections_len, 0) != 0) goto out;
@@ -1519,6 +1590,8 @@ int hv_state_load(HvVmapple *b, const char *path) {
     unlink(consumed_path);
     (void)fsync_dir_of(path);
     rc = 0;
+    fprintf(stderr, "hengevm: state: %llu MB: checked in %llu ms, put back in %llu, devices and GPU %llu\n", (unsigned long long)(file_size >> 20),
+            (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(now_ms() - t2));
 
 out:
     if (fd >= 0) close(fd);
