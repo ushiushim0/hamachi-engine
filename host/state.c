@@ -1,5 +1,6 @@
 #include "state.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -10,6 +11,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <elf.h>
+#include <link.h>
+#endif
 #ifdef __linux__
 #include <linux/falloc.h>
 #include <sys/auxv.h>
@@ -47,7 +52,7 @@
 #define HV_STATE_MAX_METAL   (1024ull << 20)
 
 #ifndef HV_ENGINE_BUILD_ID
-#define HV_ENGINE_BUILD_ID "henge-next-arm64-state-v1"
+#define HV_ENGINE_BUILD_ID "hengevm-arm64-state-v2"
 #endif
 
 #define HV_STATE_HDR_OFF_SHA256 (HV_STATE_ALIGN - 32u)
@@ -206,9 +211,131 @@ static void sha256_buf(const void *data, size_t len, uint8_t out[32]) {
     sha256_final(&c, out);
 }
 
+/* The build that wrote a state is the only one that reads it: what a device keeps may change meaning
+   between builds without its section's version following. The linker's build id (--build-id, a hash
+   of the library's contents) stands for the build; the same sources give the same one. */
+#ifdef __ANDROID__
+static int find_build_id(struct dl_phdr_info *info, size_t size, void *out) {
+    (void)size;
+    Sha256Ctx *c = out;
+    uintptr_t here = (uintptr_t)&find_build_id;
+    int mine = 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        uintptr_t at = (uintptr_t)info->dlpi_addr + p->p_vaddr;
+        if (p->p_type == PT_LOAD && here >= at && here < at + p->p_memsz) mine = 1;
+    }
+    if (!mine) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &info->dlpi_phdr[i];
+        if (p->p_type != PT_NOTE) continue;
+        const uint8_t *n = (const uint8_t *)((uintptr_t)info->dlpi_addr + p->p_vaddr), *end = n + p->p_memsz;
+        while (n + sizeof(ElfW(Nhdr)) <= end) {
+            const ElfW(Nhdr) *h = (const ElfW(Nhdr) *)n;
+            const uint8_t *name = n + sizeof *h, *desc = name + ((h->n_namesz + 3u) & ~3u);
+            if (desc + h->n_descsz > end) break;
+            if (h->n_type == NT_GNU_BUILD_ID && h->n_namesz == 4 && !memcmp(name, "GNU", 4)) {
+                sha256_update(c, desc, h->n_descsz);
+                return 1;
+            }
+            n = desc + ((h->n_descsz + 3u) & ~3u);
+        }
+    }
+    return 2;
+}
+#endif
+
 static void compute_build_id(uint8_t out[32]) {
-    const char *id = HV_ENGINE_BUILD_ID;
-    sha256_buf(id, strlen(id), out);
+    Sha256Ctx c;
+    sha256_init(&c);
+    sha256_update(&c, HV_ENGINE_BUILD_ID, strlen(HV_ENGINE_BUILD_ID));
+#ifdef __ANDROID__
+    if (dl_iterate_phdr(find_build_id, &c) != 1) fprintf(stderr, "hengevm: state: this build has no build id\n");
+#endif
+    sha256_final(&c, out);
+}
+
+/* ---- The guest's calendar ----
+   The counter goes on where it stood, so that no timer or watchdog of the guest sees the time away; but then
+   macOS's calendar is behind by as much, and nothing in it notices (its RTC is right, timed reads it and does not
+   act; seen on 27.2). So what settimeofday does in XNU is done here: the time away is added to the kernel's
+   clock_calend (osfmk/kern/clock.c: boottime and bintime) and to the copy programs read on the comm page
+   (new_commpage_timeofday_data_t). Both are looked for while memory is put back and must be right in every
+   field and agree with each other; else nothing is touched and the guest's calendar stays behind. */
+#define CAL_MAX 8
+#define TICK_SCALE 768614336404ull /* 2^64 / 24 MHz; NTP's corrections are some ppm of it */
+
+typedef struct {
+    pthread_mutex_t mu;
+    uint64_t *cal[CAL_MAX], *page[CAL_MAX];
+    int ncal, npage;
+} GuestCalendar;
+
+static int plausible_time(uint64_t sec) {
+    return sec > 1500000000ull && sec < 5000000000ull;
+}
+
+static void calendar_scan(GuestCalendar *g, uint8_t *mem, size_t len) {
+    const uint64_t lo = TICK_SCALE - TICK_SCALE / 1000, span = TICK_SCALE / 500;
+    uint64_t *w = (uint64_t *)(void *)mem;
+    size_t n = len / 8;
+    for (size_t at = 0; at < n; at += 512) {
+        size_t end = at + 512 < n ? at + 512 : n;
+        unsigned any = 0;
+        for (size_t i = at; i < end; i++) any |= w[i] - lo <= span;
+        if (!any) continue;
+        for (size_t i = at; i < end; i++) {
+            if (w[i] - lo > span) continue;
+            /* clock_calend: s_scale_ns, s_adj_nsx, [tick_scale_x], offset_count, then offset, bintime and
+               boottime as seconds and 2^-64 seconds; bintime is the sum of the two others */
+            if (i >= 2 && i + 8 <= n) {
+                uint64_t *c = w + i - 2, frac = c[5] + c[9];
+                if (c[0] > 999000000ull && c[0] < 1001000000ull && plausible_time(c[8]) && c[7] == frac && c[6] == c[4] + c[8] + (frac < c[5])) {
+                    pthread_mutex_lock(&g->mu);
+                    if (g->ncal < CAL_MAX) g->cal[g->ncal] = c;
+                    g->ncal++;
+                    pthread_mutex_unlock(&g->mu);
+                }
+            }
+            /* the comm page: TimeStamp_tick, _sec, _frac, [Ticks_scale], Ticks_per_sec */
+            if (i >= 3 && i + 2 <= n && w[i + 1] == 24000000ull && plausible_time(w[i - 2])) {
+                pthread_mutex_lock(&g->mu);
+                if (g->npage < CAL_MAX) g->page[g->npage] = w + i - 3;
+                g->npage++;
+                pthread_mutex_unlock(&g->mu);
+            }
+        }
+    }
+}
+
+static void calendar_add(uint64_t *sec_frac, uint64_t ns) {
+    uint64_t frac = (uint64_t)(((__uint128_t)(ns % 1000000000ull) << 64) / 1000000000ull);
+    uint64_t was = sec_frac[1];
+    sec_frac[1] += frac;
+    sec_frac[0] += ns / 1000000000ull + (sec_frac[1] < was);
+}
+
+static void calendar_advance(GuestCalendar *g, uint64_t ns) {
+    uint64_t *c = NULL, *page = NULL;
+    int agree = 0;
+    for (int i = 0; i < g->ncal && i < CAL_MAX; i++)
+        for (int j = 0; j < g->npage && j < CAL_MAX; j++) {
+            uint64_t *q = g->cal[i], *p = g->page[j];
+            /* The kernel keeps older calendars too (two beside the real one on 27.2): only the real one has the
+               very scale the page has. Both say what time it was at a count of their own: the same clock? */
+            if (q[2] != p[3]) continue;
+            double cal = (double)(int64_t)(q[6] - p[1]) + ((double)q[7] - (double)p[2]) / 18446744073709551616.0;
+            double off = cal - (double)(int64_t)(q[3] - p[0]) / 24e6;
+            if (off > -0.005 && off < 0.005) c = q, page = p, agree++;
+        }
+    if (agree != 1) {
+        fprintf(stderr, "hengevm: state: the guest's calendar was not found (%d, %d, %d): it is %.0f s behind\n", g->ncal, g->npage, agree, (double)ns / 1e9);
+        return;
+    }
+    calendar_add(c + 6, ns);
+    calendar_add(c + 8, ns);
+    calendar_add(page + 1, ns);
+    fprintf(stderr, "hengevm: state: the guest's calendar moved on by %.3f s\n", (double)ns / 1e9);
 }
 
 /* ---- Structs for file header, disk identity, and RAM index ---- */
@@ -417,6 +544,7 @@ static int compute_disk_id(HvDisk *d, DiskId *out) {
 #endif
     Sha256Ctx ctx;
     sha256_init(&ctx);
+    if (d->ov) sha256_update(&ctx, "overlay", 7); /* a throw-away disk is never the same as the image itself */
     if (d->size <= (1u << 20)) {
         uint8_t *buf = malloc(65536);
         if (!buf) return -1;
@@ -937,6 +1065,7 @@ typedef struct {
     RamChunkDesc *chunks;
     RamRunDesc *runs;
     int use_seek_data;
+    GuestCalendar calendar; /* found while loading */
 } RamIoCtx;
 
 static int scan_chunk_runs(RamIoCtx *ctx, uint32_t c, RamRunDesc **out_runs, uint32_t *out_nruns) {
@@ -1180,7 +1309,9 @@ static void *ram_worker(void *opaque) {
                 const RamRunDesc *rn = &ctx->runs[cd->first_run + j];
                 if (rn->start_page > cur) punch_ram_gap(ctx->b, cur, rn->start_page);
                 size_t bytes = (size_t)rn->page_count * HV_STATE_PAGE;
-                memcpy(ctx->b->ram + (uint64_t)rn->start_page * HV_STATE_PAGE, stage + pos, bytes);
+                uint8_t *to = ctx->b->ram + (uint64_t)rn->start_page * HV_STATE_PAGE;
+                memcpy(to, stage + pos, bytes);
+                calendar_scan(&ctx->calendar, to, bytes);
                 pos += bytes;
                 cur = (uint64_t)rn->start_page + rn->page_count;
             }
@@ -1282,7 +1413,58 @@ static uint64_t now_ms(void) {
 
 /* ---- Public API ---- */
 
+/* What was written to the disk is on the phone's storage, whatever HV_FLUSH says: the state is of no
+   use beside an older disk. */
+static int sync_disk(HvDisk *d) {
+    if (!d || d->fd < 0 || d->ov || d->readonly) return 0;
+    if (d->wfd >= 0 && fsync(d->wfd) != 0) return -1;
+    return fsync(d->fd);
+}
+
+static int state_save(HvVmapple *b, const char *path, int stop);
+
 int hv_state_save(HvVmapple *b, const char *path) {
+    return state_save(b, path, 0);
+}
+
+int hv_state_save_stop(HvVmapple *b, const char *path) {
+    return state_save(b, path, 1);
+}
+
+void hv_state_discard(const char *path) {
+    char p[1200], dir[1100];
+    static const char *const ends[] = {"", ".root", ".aux"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(p, sizeof p, "%s%s", path, ends[i]);
+        unlink(p);
+    }
+    hv_state_sweep(path);
+    snprintf(dir, sizeof dir, "%s", path);
+    (void)fsync_dir_of(dir);
+}
+
+void hv_state_sweep(const char *path) {
+    char dir[1100];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    const char *base = slash + 1;
+    size_t n = strlen(base);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    for (struct dirent *e; (e = readdir(d));) {
+        if (strncmp(e->d_name, base, n)) continue;
+        const char *rest = e->d_name + n;
+        if (strncmp(rest, ".tmp.", 5) && strncmp(rest, ".consumed.", 10)) continue;
+        char p[1400];
+        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+        unlink(p);
+    }
+    closedir(d);
+}
+
+static int state_save(HvVmapple *b, const char *path, int stop) {
     if (!b || !path || !*path || !b->m || !b->ram || !b->rom || !b->cfg) return -1;
     if ((b->ram_size % HV_STATE_PAGE) != 0) return -1;
     if (hv_self != NULL) return -1; /* must not be called from a vCPU thread */
@@ -1290,6 +1472,7 @@ int hv_state_save(HvVmapple *b, const char *path) {
     int rc = -1;
     int fd = -1;
     int direct_used = 0;
+    int placed = 0; /* the state is under its own name */
     size_t tmp_len = strlen(path) + 64;
     char *tmp_path = malloc(tmp_len);
     if (!tmp_path) return -1;
@@ -1303,6 +1486,7 @@ int hv_state_save(HvVmapple *b, const char *path) {
     RamIoCtx ctx;
     memset(&ctx, 0, sizeof ctx);
     pthread_mutex_init(&ctx.mu, NULL);
+    pthread_mutex_init(&ctx.calendar.mu, NULL);
 
     uint64_t t0 = now_ms();
     quiesce_machine(b);
@@ -1318,6 +1502,7 @@ int hv_state_save(HvVmapple *b, const char *path) {
     hv_pvg_lite_get_mode(&hdr.screen_w, &hdr.screen_h);
     hdr.ram_size = b->ram_size;
 
+    if (sync_disk(board_root_disk(b)) != 0 || sync_disk(board_aux_disk(b)) != 0) goto out;
     if (compute_disk_id(board_root_disk(b), &hdr.root_disk) != 0) goto out;
     if (compute_disk_id(board_aux_disk(b), &hdr.aux_disk) != 0) goto out;
 
@@ -1401,16 +1586,18 @@ int hv_state_save(HvVmapple *b, const char *path) {
     }
     fd = -1;
 
-    if (rename(tmp_path, path) != 0) goto out;
-    if (fsync_dir_of(path) != 0) goto out;
-
     /* A test on a throw-away disk: what it wrote goes beside the state, while the machine still stands. */
     if (board_root_disk(b) && board_root_disk(b)->ov) {
-        snprintf(tmp_path, tmp_len, "%s.root", path);
-        if (hv_disk_overlay_write(board_root_disk(b), tmp_path) != 0) goto out;
-        snprintf(tmp_path, tmp_len, "%s.aux", path);
-        if (hv_disk_overlay_write(board_aux_disk(b), tmp_path) != 0) goto out;
+        char ov[1200];
+        snprintf(ov, sizeof ov, "%s.root", path);
+        if (hv_disk_overlay_write(board_root_disk(b), ov) != 0) goto out;
+        snprintf(ov, sizeof ov, "%s.aux", path);
+        if (hv_disk_overlay_write(board_aux_disk(b), ov) != 0) goto out;
     }
+
+    if (rename(tmp_path, path) != 0) goto out;
+    placed = 1;
+    if (fsync_dir_of(path) != 0) goto out;
 
     rc = 0;
     fprintf(stderr, "hengevm: state: stopped in %llu ms, devices and GPU %llu, looked for pages in use %llu, %llu MB of memory written in %llu, the rest %llu\n",
@@ -1419,7 +1606,7 @@ int hv_state_save(HvVmapple *b, const char *path) {
 
 out:
     if (fd >= 0) close(fd);
-    if (rc != 0) unlink(tmp_path);
+    if (rc != 0) unlink(placed ? path : tmp_path); /* the machine runs on: no state of it may stay */
     if (ctx.chunk_runs) {
         for (uint32_t c = 0; c < ctx.nchunks; c++) free(ctx.chunk_runs[c]);
         free(ctx.chunk_runs);
@@ -1432,9 +1619,11 @@ out:
     hv_sbuf_free(&sec_buf);
     hv_sbuf_free(&tbl_buf);
     free(tmp_path);
-    resume_machine(b);
+    if (rc != 0 || !stop) resume_machine(b);
     return rc;
 }
+
+#define REFUSE(why) do { fprintf(stderr, "hengevm: state: refused: " why "\n"); goto out; } while (0)
 
 int hv_state_load(HvVmapple *b, const char *path) {
     if (!b || !path || !*path || !b->m || !b->ram || !b->rom || !b->cfg) return -1;
@@ -1469,6 +1658,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     RamIoCtx ctx;
     memset(&ctx, 0, sizeof ctx);
     pthread_mutex_init(&ctx.mu, NULL);
+    pthread_mutex_init(&ctx.calendar.mu, NULL);
 
     size_t consumed_len = strlen(path) + 64;
     char *consumed_path = malloc(consumed_len);
@@ -1497,13 +1687,13 @@ int hv_state_load(HvVmapple *b, const char *path) {
 
     uint8_t build_id[32];
     compute_build_id(build_id);
-    if (memcmp(hdr.engine_build_id, build_id, 32) != 0) goto out;
+    if (memcmp(hdr.engine_build_id, build_id, 32) != 0) REFUSE("another build of the engine wrote it");
 
     uint32_t cur_w = 0, cur_h = 0;
     hv_pvg_lite_get_mode(&cur_w, &cur_h);
-    if (hdr.ncpus != (uint32_t)b->ncpus) goto out;
-    if (hdr.ram_size != b->ram_size) goto out;
-    if (hdr.screen_w != cur_w || hdr.screen_h != cur_h) goto out;
+    if (hdr.ncpus != (uint32_t)b->ncpus) REFUSE("the number of CPUs is another");
+    if (hdr.ram_size != b->ram_size) REFUSE("the memory size is another");
+    if (hdr.screen_w != cur_w || hdr.screen_h != cur_h) REFUSE("the screen size is another");
 
     if (board_root_disk(b) && board_root_disk(b)->ov) {
         char ov[1100];
@@ -1515,8 +1705,8 @@ int hv_state_load(HvVmapple *b, const char *path) {
     DiskId root_id, aux_id;
     if (compute_disk_id(board_root_disk(b), &root_id) != 0) goto out;
     if (compute_disk_id(board_aux_disk(b), &aux_id) != 0) goto out;
-    if (!disk_id_equal(&hdr.root_disk, &root_id)) goto out;
-    if (!disk_id_equal(&hdr.aux_disk, &aux_id)) goto out;
+    if (!disk_id_equal(&hdr.root_disk, &root_id)) REFUSE("the disk has changed since");
+    if (!disk_id_equal(&hdr.aux_disk, &aux_id)) REFUSE("the auxiliary storage has changed since");
 
     /* Validate section and RAM table offsets/alignments/bounds. */
     if (hdr.sections_off != HV_STATE_ALIGN) goto out;
@@ -1536,8 +1726,8 @@ int hv_state_load(HvVmapple *b, const char *path) {
     if (read_aligned_blob(fd, &sec_data, (size_t)hdr.sections_len, hdr.sections_off, &direct_used) != 0) goto out;
     uint8_t sec_sha[32];
     sha256_buf(sec_data, (size_t)hdr.sections_len, sec_sha);
-    if (memcmp(sec_sha, hdr.sections_sha256, 32) != 0) goto out;
-    if (parse_and_process_sections(b, sec_data, (size_t)hdr.sections_len, 1) != 0) goto out;
+    if (memcmp(sec_sha, hdr.sections_sha256, 32) != 0) REFUSE("the devices' part is damaged");
+    if (parse_and_process_sections(b, sec_data, (size_t)hdr.sections_len, 1) != 0) REFUSE("the devices do not fit");
 
     /* Read and verify RAM index table. */
     if (read_aligned_blob(fd, &tbl_data, (size_t)hdr.ram_table_len, hdr.ram_table_off, &direct_used) != 0) goto out;
@@ -1556,7 +1746,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     ctx.chunks = chunks;
     ctx.runs = runs;
     uint64_t t0 = now_ms();
-    if (run_ram_workers(&ctx, NULL, 2) != 0) goto out;
+    if (run_ram_workers(&ctx, NULL, 2) != 0) REFUSE("the memory is damaged or unreadable");
     uint64_t t1 = now_ms();
 
     /* One-use-only commit point: rename away and fsync directory before mutating guest state. */
@@ -1575,6 +1765,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     /* Apply all device, CPU, ROM, clock, and optional GPU sections. */
     if (parse_and_process_sections(b, sec_data, (size_t)hdr.sections_len, 0) != 0) goto out;
 
+    calendar_advance(&ctx.calendar, hv_clock_away_ns);
     hv_pcie_rebuild_lines(b->pcie);
     hv_machine_reset_after_load(b->m);
     hv_gicv3_update(b->gic);

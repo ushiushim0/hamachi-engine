@@ -33,6 +33,7 @@ extern int hv_counter_has_offset;
 uint64_t hv_counter(void);
 int hv_clock_save(HvStateBuf *b);
 int hv_clock_load(HvStateReader *r, int dry_run);
+extern uint64_t hv_clock_away_ns; /* after hv_clock_load: how long the machine stood still, by the host's wall clock */
 void hv_clock_set(uint64_t guest_counter, uint64_t rate);
 void hv_clock_clear_offset(void);
 

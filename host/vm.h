@@ -54,6 +54,14 @@ void hv_vm_set_poll(void (*poll)(void));
    machine stops (powered off, a fatal error, or hv_vm_stop), after the disks
    are flushed; reason is an HV_EXIT_* value. */
 void hv_vm_start(int cpu0, void (*on_exit)(int reason));
+/* Saves the running machine to path and leaves it stopped: 0, and the process should end. Nonzero: it
+   could not be saved and runs on. Takes seconds; not on a CPU's thread. */
+int hv_vm_suspend(const char *path);
+/* After hv_vm_create, instead of nothing before hv_vm_start: puts the machine saved at path back.
+   NONE and REFUSED (it does not fit this build, machine or disk; it is deleted): hv_vm_start boots the
+   Mac as usual. BROKEN: half done, the machine must not be started. A state is used once. */
+enum { HV_RESUME_NONE, HV_RESUME_DONE, HV_RESUME_REFUSED, HV_RESUME_BROKEN };
+int hv_vm_resume(const char *path);
 /* Call on a thread before it runs guest code (hv_vm_start's threads do): see vm.c. */
 void hv_vm_prepare_cpu_thread(void);
 /* That, and the scheduling class the guest's CPUs run at. */

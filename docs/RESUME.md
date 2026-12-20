@@ -55,7 +55,27 @@ Works on the Fold7 with macOS 27.2 on a throw-away disk (`HV_DISK_OVERLAY=1`): s
 second time; the screen before and after is the same picture. 3.4 GB: 2.3-2.9 s to save, 2.1-2.9 s to read back, the desktop 3-4 s after the app starts.
 
 - CPUs, devices, memory, disk identity: host/state.c. The GPU's part: hayate crates/hayate-pvg/src/state.rs (display surfaces into their guest pages; 7 textures and heaps of 1 MB in all; up to 377 released functions, 3 MB).
-- Switches, testing only: HV_STATE=<file>, knob HV_STATE_SAVE=1, HV_STATE_LOAD=1. A state that does not fit is refused and macOS starts as always (seen once, by a bug since fixed).
+- The engine's way in: hv_vm_suspend (saves, then stays stopped: the process ends; runs on when saving failed) and hv_vm_resume before hv_vm_start (host/vm.h). JNI: Native.suspend(), states
+  RESUMING/SUSPENDING/SUSPENDED, Native.resumed(). The file is `suspended.state` in the Mac's folder; Native.start uses it up by itself, on a thread of its own.
+- Decided by the user (2026-12-20): suspended by a button only, never by itself on leaving the app.
+- The app: Suspend in the running Mac's menu; Home shows "Suspended" and Resume; "Discard suspended state" in the Mac's settings. `suspended.info` holds the screen size, cores and memory it ran with:
+  the resume uses those, whatever the settings say by now.
 
-Not done: the real disk (a state must never be used after the disk went on); sound playing while saved; Ventura; the engine's build id in the header is a constant, so a state of an older engine is not refused yet; left-over .tmp and
-.consumed files; the state holds the guest's memory unencrypted, in the app's private folder; the app's side (when to save, the button, telling the user).
+## What keeps a state from being used wrongly
+- The disk is synced before its identity (size, time of the last write, 16 samples) is taken, and the machine never runs on after a successful save.
+- Refused: another build of the library (its linker build id), cores, memory, screen size, a disk written to since, a throw-away disk's state on the real disk and the other way round, any checksum.
+- A refused state is deleted before the Mac starts as usual, so it can never be tried later. A used one is renamed away before the guest's memory is touched.
+- `.tmp.*` and `.consumed.*` of broken-off runs are removed at the next start.
+
+- The calendar: the counter goes on where it stood, so macOS's clock was behind by the time away and stayed so (timed reads the right RTC and does nothing). host/state.c adds the time to XNU's
+  clock_calend and the comm page's copy, found by their contents and checked against each other; if they are not exactly one, nothing is written. A menu clock shows it at its next minute.
+
+## Tested on the Fold7 (2026-12-20, by the button's own code, all on a throw-away disk)
+- 27.2: 2.7-3.7 s to save, 2.3-2.4 s to load, the desktop within about 3 s of the start; five times in a row in one session; in the middle of Spotlight; while afplay played (it played on); network after
+  each; the clock 0.002 s off (sntp) after 86 s away.
+- Ventura 13.0.1 at its login window: the same, calendar too.
+- Another build: refused, "could not resume" shown, started as usual. A save that fails at its last step: said so, the Mac ran on.
+- test_state: 163 checks, 0 failures.
+
+Not tested: the real disk; a phone restart in between; the screen folded or turned in between; hours or days away; phones with the Mac's memory on storage.
+Not done: an update of the app makes a suspended Mac start as usual (unsaved work lost; Home says so beforehand); the state holds the guest's memory unencrypted in the app's private folder, as the disk is.

@@ -24,13 +24,14 @@
 #include "pl061.h"
 #include "pvg_lite.h"
 #include "rom.h"
+#include "state.h"
 #include "vm.h"
 #include "vmapple.h"
 #include "xhci.h"
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "hayate", __VA_ARGS__)
 
-enum { NOT_STARTED, RUNNING, STOPPED, RESET, SHUT_DOWN };
+enum { NOT_STARTED, RUNNING, STOPPED, RESET, SHUT_DOWN, RESUMING, SUSPENDING, SUSPENDED };
 static volatile int state;
 static struct timespec started_at;
 static char files_dir[1024];
@@ -137,6 +138,67 @@ static int exists(const char *dir, const char *name) {
 
 static void set_default(const char *name, const char *value) {
     if (!getenv(name)) setenv(name, value, 1);
+}
+
+/* The Mac suspended by the app's menu: all of it in one file beside its disk, used up by the next start
+   (host/state.c). */
+static char state_path[1100];
+static volatile int resumed; /* HV_RESUME_* */
+static char start_args[512];
+
+static void run_machine(void) {
+    clock_gettime(CLOCK_MONOTONIC, &started_at);
+    state = RUNNING;
+    hv_vm_start(1, on_machine_exit);
+}
+
+static void *resume_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(), "hengevm.resume");
+    int r = hv_vm_resume(state_path);
+    resumed = r;
+    if (r == HV_RESUME_BROKEN) {
+        snprintf(stop_reason, sizeof stop_reason, "the suspended state could not be put back");
+        fprintf(stderr, "hayate: the resume broke off half way, not starting\n");
+        state = STOPPED;
+        return NULL;
+    }
+    LOG("the suspended Mac %s", r == HV_RESUME_DONE ? "goes on" : "could not be resumed: starting it as usual");
+    run_machine();
+    if (r != HV_RESUME_DONE) hv_android_add_boot_args(start_args);
+    return NULL;
+}
+
+static void *suspend_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(), "hengevm.suspend");
+    int r = hv_vm_suspend(state_path);
+    /* unless the Mac stopped by itself meanwhile */
+    if (r != 0) __sync_bool_compare_and_swap(&state, SUSPENDING, RUNNING);
+    else if (!__sync_bool_compare_and_swap(&state, SUSPENDING, SUSPENDED)) hv_state_discard(state_path);
+    LOG("the Mac %s", r == 0 ? "is suspended" : "could not be suspended and runs on");
+    return NULL;
+}
+
+/* Saves the running Mac and stops it: state() goes from SUSPENDING to SUSPENDED (end the process then),
+   or back to RUNNING when it could not be saved. False: not running. */
+JNIEXPORT jboolean JNICALL Java_dev_hayate_android_Native_suspend(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    if (!state_path[0] || !__sync_bool_compare_and_swap(&state, RUNNING, SUSPENDING)) return JNI_FALSE;
+    pthread_t t;
+    if (pthread_create(&t, NULL, suspend_thread, NULL) != 0) {
+        state = RUNNING;
+        return JNI_FALSE;
+    }
+    pthread_detach(t);
+    return JNI_TRUE;
+}
+
+/* 0 the Mac was started as usual, 1 it went on from where it was suspended, 2 it was suspended but
+   could not go on and was started as usual, 3 half put back and not started. */
+JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_resumed(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    return resumed;
 }
 
 /* start(machineDir, ramMb, bootArgs, gpuLib, width, height, widthMm, heightMm): 0 started, -1 already
@@ -274,10 +336,21 @@ JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_start(JNIEnv *env, jclass 
     fprintf(stderr, "hayate: Henge engine, %d CPUs, %d MB RAM, display %ux%u (%dx%d mm), ecid %llu, kernel command line + \"%s\"\n",
             cpus, ram_mb, screen_w, screen_h, width_mm, height_mm, (unsigned long long)ecid, boot_args);
     LOG("starting the Mac in %s (Henge engine, %d CPUs, %d MB)", dir, cpus, ram_mb);
-    clock_gettime(CLOCK_MONOTONIC, &started_at);
-    state = RUNNING;
-    hv_vm_start(1, on_machine_exit);
-    hv_android_add_boot_args(boot_args[0] ? boot_args : getenv("HV_KERNEL_BOOT_ARGS"));
+    const char *extra = boot_args[0] ? boot_args : getenv("HV_KERNEL_BOOT_ARGS");
+    snprintf(state_path, sizeof state_path, "%s/suspended.state", dir);
+    if (access(state_path, F_OK) == 0) { /* seconds of reading: not on the app's main thread */
+        snprintf(start_args, sizeof start_args, "%s", extra ? extra : "");
+        state = RESUMING;
+        pthread_t t;
+        if (pthread_create(&t, NULL, resume_thread, NULL) == 0) {
+            pthread_detach(t);
+            return 0;
+        }
+        hv_state_discard(state_path);
+        resumed = HV_RESUME_REFUSED;
+    } else hv_state_sweep(state_path);
+    run_machine();
+    hv_android_add_boot_args(extra);
     return 0;
 }
 
@@ -379,6 +452,7 @@ static void send_pointer(int8_t wheel, int8_t pan) {
 JNIEXPORT void JNICALL Java_dev_hayate_android_Native_resizeDisplay(JNIEnv *env, jclass cls, jint width, jint height,
                                                                     jint width_mm, jint height_mm) {
     (void)env, (void)cls;
+    if (state == RESUMING || state == SUSPENDING || state == SUSPENDED) return; /* the size is part of what is saved */
     uint32_t w = width > 0 ? ((uint32_t)width & ~7u) : 0;
     uint32_t h = height > 0 ? ((uint32_t)height & ~7u) : 0;
     if (w < 320) w = 320;
@@ -518,7 +592,8 @@ JNIEXPORT void JNICALL Java_dev_hayate_android_Native_powerButton(JNIEnv *env, j
     if (pthread_create(&t, NULL, power_release, NULL) == 0) pthread_detach(t);
 }
 
-/* 0 not started, 1 running, 2 stopped, 3 the Mac asked for a restart, 4 the Mac shut down. */
+/* 0 not started, 1 running, 2 stopped, 3 the Mac asked for a restart, 4 the Mac shut down, 5 being put back
+   where it was suspended, 6 being suspended, 7 suspended. */
 JNIEXPORT jint JNICALL Java_dev_hayate_android_Native_state(JNIEnv *env, jclass cls) {
     (void)env, (void)cls;
     return state;

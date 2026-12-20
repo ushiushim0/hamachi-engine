@@ -782,6 +782,19 @@ static void test_rejections(const char *root_path, const char *aux_path, const c
     check_true("rej src create", vm_create(src, root_path, aux_path, NULL, 2, RAM_SIZE, 1280, 720) == 0);
     memset(src->board.ram + 0x20000, 0x55, 16384);
     check_true("rej src save", hv_state_save(&src->board, good) == 0);
+    /* Saved for good: the machine stays paused; then the state and what broken-off runs left go away. */
+    snprintf(bad, sizeof bad, "%s/hv-state-stop.bin", dir);
+    char left[2][560];
+    snprintf(left[0], sizeof left[0], "%s.tmp.1", bad);
+    snprintf(left[1], sizeof left[1], "%s.consumed.1", bad);
+    check_true("save and stop", hv_state_save_stop(&src->board, bad) == 0 && access(bad, F_OK) == 0);
+    for (int i = 0; i < 2; i++) close(open(left[i], O_CREAT | O_WRONLY, 0600));
+    hv_state_sweep(bad);
+    check_true("sweep takes the leftovers", access(left[0], F_OK) != 0 && access(left[1], F_OK) != 0);
+    check_true("sweep leaves the state", access(bad, F_OK) == 0);
+    hv_state_discard(bad);
+    check_true("discard takes the state", access(bad, F_OK) != 0);
+    snprintf(bad, sizeof bad, "%s/hv-state-bad.bin", dir);
     vm_destroy(src);
     free(src);
 

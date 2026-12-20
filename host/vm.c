@@ -385,41 +385,37 @@ static void *cpu0_thread(void *unused) {
     return NULL;
 }
 
-/* HV_STATE=<file>: the machine can be saved there ("knob HV_STATE_SAVE=1", from the app's debug intent) and, with
-   HV_STATE_LOAD=1, starts from it. Testing only so far: the GPU's side is not in it. */
 static double secs(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
-static void *state_save_thread(void *unused) {
-    (void)unused;
+int hv_vm_suspend(const char *path) {
+    /* A real Mac's state is never replaced by a throw-away disk's (HV_DISK_OVERLAY). */
+    char ov[1200];
+    snprintf(ov, sizeof ov, "%s.root", path);
+    if (disk.ov && access(path, F_OK) == 0 && access(ov, F_OK) != 0) return -1;
     double t = secs();
-    int r = hv_state_save(&board, getenv("HV_STATE"));
+    int r = hv_state_save_stop(&board, path);
     fprintf(stderr, "hengevm: state: save %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
-    return NULL;
+    return r;
 }
 
-static int state_command(const char *name, int value) {
-    if (strcmp(name, "HV_STATE_SAVE")) return 0;
-    pthread_t t;
-    if (value && pthread_create(&t, NULL, state_save_thread, NULL) == 0) pthread_detach(t);
-    return 1;
-}
-
-static void state_setup(void) {
-    const char *path = getenv("HV_STATE"), *load = getenv("HV_STATE_LOAD");
-    if (!path || !*path) return;
-    hv_knob_other = state_command;
-    if (!load || !atoi(load)) return;
+int hv_vm_resume(const char *path) {
+    hv_state_sweep(path);
+    if (access(path, F_OK) != 0) return HV_RESUME_NONE;
     double t = secs();
     int r = hv_state_load(&board, path);
     fprintf(stderr, "hengevm: state: load %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
-    if (r != 0 && access(path, F_OK) != 0) { /* past the point where the state is used up: this machine is half of each */
-        fprintf(stderr, "hengevm: state: broken off half way, stopping\n");
-        _exit(3);
+    if (r == 0) {
+        hv_state_discard(path); /* the throw-away disk's blocks */
+        return HV_RESUME_DONE;
     }
+    if (access(path, F_OK) != 0) return HV_RESUME_BROKEN; /* past the point where the state is used up */
+    /* The Mac starts as usual now and its disk moves on: the state must never be tried again. */
+    if (!disk.ov) hv_state_discard(path);
+    return HV_RESUME_REFUSED;
 }
 
 void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
@@ -428,7 +424,6 @@ void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);
     pthread_t t;
-    state_setup();
 #ifdef __ANDROID__
     hv_adpf_start();
     /* HV_BALLOON_AUTO: the balloon (HV_BALLOON) follows the phone's free memory */

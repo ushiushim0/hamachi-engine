@@ -27,7 +27,7 @@ ASFLAGS = -Wa,--noexecstack -I$(B)/gen $(PICFLAGS)
 # The test programs are written for Apple's assembler, whose default CPU is an M1
 # (PAC, LSE, DIT, ...). They also run natively here, so the CPU must have those too.
 TEST_ASFLAGS = $(ASFLAGS) -mcpu=apple-m1
-LDFLAGS = -Wl,-z,noexecstack -Wl,-z,max-page-size=16384
+LDFLAGS = -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1
 LIBS = -lm
 
 CORE = $(B)/core/classify.o $(B)/core/operands.o $(B)/core/translate.o $(B)/core/dispatch.o $(B)/core/mmu.o \

@@ -56,10 +56,8 @@ static void knobs_init(void) {
 #endif
 }
 
-int (*hv_knob_other)(const char *name, int value);
 
 int hv_knob_set(HvMachine *m, const char *name, int value) {
-    if (hv_knob_other && hv_knob_other(name, value)) return 1;
     for (int i = 0; i < HV_K_COUNT; i++)
         if (!strcmp(name, hv_knob_names[i])) {
             int old = hv_knob[i];

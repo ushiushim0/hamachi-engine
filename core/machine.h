@@ -435,7 +435,6 @@ static inline uint64_t hv_share_va(HvRam *ram, uint64_t pg, uint64_t va, uint64_
     return (c & ~mask) | (va & mask);
 }
 int hv_knob_set(HvMachine *m, const char *name, int value);
-extern int (*hv_knob_other)(const char *name, int value); /* names that are no knob (the host's test commands): 1 if known */
 /* HV_PERFMAP=1 (profiling): each block placed is noted in <hv_perfmap_dir>/perfmap.txt, "hot words cold words va flags
    jit_gen" in hex, so a profile's samples in the JIT region can be put down to guest code (tools: perfmap.py). */
 extern const char *hv_perfmap_dir;

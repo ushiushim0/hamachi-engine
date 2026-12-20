@@ -267,19 +267,33 @@ uint64_t hv_counter(void) {
     return counter();
 }
 
+uint64_t hv_clock_away_ns;
+
+static uint64_t wall_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_REALTIME, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
 int hv_clock_save(HvStateBuf *b) {
     uint64_t guest_now = hv_counter();
     uint64_t rate = hv_knob[HV_K_VCLOCK] ? __atomic_load_n(&hv_vclock.rate, __ATOMIC_RELAXED) : 256;
     hv_sbuf_u64(b, guest_now);
     hv_sbuf_u64(b, rate);
+    hv_sbuf_u64(b, wall_ns());
     return b->err ? -1 : 0;
 }
 
 int hv_clock_load(HvStateReader *r, int dry_run) {
     uint64_t guest_now = hv_sread_u64(r);
     uint64_t rate = hv_sread_u64(r);
+    uint64_t saved = hv_sread_u64(r);
     if (r->err || rate < 64 || rate > 4096) return -1;
-    if (!dry_run) hv_clock_set(guest_now, rate);
+    if (!dry_run) {
+        uint64_t now = wall_ns();
+        hv_clock_away_ns = now > saved ? now - saved : 0;
+        hv_clock_set(guest_now, rate);
+    }
     return 0;
 }
 
