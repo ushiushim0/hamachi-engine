@@ -252,6 +252,9 @@ void hv_flush_blocks(HvMachine *m) {
     }
     hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0; /* safe to switch only under STW */
     hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
+    hv_memfast = hv_knob[HV_K_MEMFAST] != 0;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) hv_cpu_sync_tlb_base(m->cpus[i]);
     if (hv_cold_small && hv_cold_small_alloc(m) != 0) {
         hv_cold_small = 0;
         hv_far_adrp = hv_knob[HV_K_FAR_ADRP] != 0;
@@ -1170,10 +1173,12 @@ uint32_t hv_helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     if (r && cpu->exit_reason == HV_EXIT_EXCEPTION) {
         void *code = fast_resume(cpu);
         if (code) {
+            hv_cpu_sync_tlb_base(cpu);
             cpu->helper_ret = (uint64_t)(uintptr_t)code;
             return 0;
         }
     }
+    if (!r) hv_cpu_sync_tlb_base(cpu);
     return r;
 }
 
@@ -2207,6 +2212,7 @@ static int run_loop(HvCpu *cpu, int one) {
             fprintf(stderr, "hengevm: cpu %u entering %p (rx+%llx, used %llx) for va %llx: block gen %u, now %u, maker %u\n", cpu->index, (void *)b->code, (unsigned long long)(b->code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, (unsigned long long)b->va, b->jit_gen, m->jit_gen, b->maker);
         if (b->shared) cpu->vdelta = (int64_t)(cpu->pc - b->va);
         cpu->isb_seq = __atomic_load_n(&m->code_seq, __ATOMIC_ACQUIRE); /* hv_enter's isb comes after */
+        hv_cpu_sync_tlb_base(cpu);
         hv_enter(cpu, b->code);
 
         if (cpu->exit_reason == HV_EXIT_BRANCH && cpu->last_stub && m->chain) {

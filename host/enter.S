@@ -40,7 +40,8 @@
 #define CPU_RET_MISS_THUNK 0x568
 #define CPU_IJC_MISS_THUNK 0x570
 #define CPU_JIT_BASE 0x578
-#define CPU_TLB 0x580
+#define CPU_TLB_BASE 0x580
+#define CPU_TLB 0x600
 #define IJC_BITS 18
 #define OP_GROUP_MEM 13
 
@@ -73,7 +74,10 @@
     stp x21, x22, [x28, #168]
     stp x23, x24, [x28, #184]
     stp x25, x26, [x28, #200]
+    ldr x6, [x28, #CPU_TLB_BASE]
+    cbnz x6, 9f
     str x27, [x28, #216]
+9:
     str x29, [x28, #232]
 .endm
 
@@ -136,7 +140,10 @@
     ldp x21, x22, [x28, #168]
     ldp x23, x24, [x28, #184]
     ldp x25, x26, [x28, #200]
+    ldr x27, [x28, #CPU_TLB_BASE]
+    cbnz x27, 9f
     ldr x27, [x28, #216]
+9:
     ldp x29, x30, [x28, #232]
 .endm
 
@@ -373,7 +380,7 @@ _hv_xjump_thunk:
     ldr x7, [x7, #8]
     ubfx x6, x7, #14, #14
     add x6, x28, x6, lsl #5
-    ldr x15, [x6, #(CPU_TLB + 16)]        // exec_tag, table 0 (table-major)
+    ldr x15, [x6, #(CPU_TLB + 24)]        // exec_tag, table 0 (table-major)
     eor x15, x15, #0x8080808080808080
     cbnz x15, 7f
     ldr x15, [x6, #CPU_TLB]               // read_tag: data may be in the slot
@@ -509,10 +516,11 @@ Lcold_rc_check:
     ldr x15, [x28, #0x130]
     ldr w15, [x15, #28]
     tbnz w15, #2, 1f
-    ldr x15, [x6, #0x580]
+    ldr x15, [x6, #CPU_TLB]
     b 2f
-1:  ldr x15, [x6, #0x588]
+1:  ldr x15, [x6, #(CPU_TLB + 16)]
 2:  sub x15, x7, x15
+    str x6, [x28, #0x128]         // spill[2]: entry ptr before CPU_TLB (for Lcold_rc_memfast)
     ldr x6, [x28, #0x130]
     ldr w6, [x6, #28]
     ubfx x6, x6, #3, #5
@@ -520,6 +528,8 @@ Lcold_rc_check:
     lsr x15, x15, #14
     cbnz x15, Lcold_rc_miss
     ldr x6, [x28, #0x130]
+    ldr w15, [x6, #28]
+    tbnz w15, #30, Lcold_rc_memfast
     ldr w15, [x6, #24]
     sub w15, w15, #1
     ldr x6, [x28, #CPU_JIT_BASE]
@@ -527,6 +537,15 @@ Lcold_rc_check:
     mov x6, x7                    // A = addr
     ldr x7, [x28, #CPU_REFILL_RET] // T
     br x15
+Lcold_rc_memfast:
+    ldr w15, [x6, #24]
+    sub w15, w15, #1
+    mov x6, x7                    // A = addr
+    ldr x7, [x28, #CPU_JIT_BASE]
+    add x7, x7, x15, lsl #2       // target = o->at + 1
+    ldr x15, [x28, #0x128]        // saved entry ptr
+    ldr x15, [x15, #(CPU_TLB + 8)] // x15 = e->addend
+    br x7
 Lcold_rc_miss:
     ldr x6, [x28, #0x130]
 

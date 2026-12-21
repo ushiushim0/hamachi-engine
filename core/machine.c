@@ -26,8 +26,9 @@ static int init_rest(HvMachine *m);
 
 int hv_far_adrp;
 int hv_cold_small;
+int hv_memfast;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD", "HV_MEMFAST"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -58,6 +59,7 @@ static void knobs_init(void) {
        against 47.0 s, 5 % fewer cycles (3 runs each, every one with it better than every one without). */
     if (!getenv("HV_XREFILL")) hv_knob[HV_K_XREFILL] = 1;
     if (!getenv("HV_AHEAD")) hv_knob[HV_K_AHEAD] = 4; /* a miss also translates up to 4 successors in its page: first launches -11 %, the usual job the same (8: -10 % and +2.5 %) */
+    if (!getenv("HV_MEMFAST")) hv_knob[HV_K_MEMFAST] = 1; /* one LDP for tag and addend, TLB base in x27, page reuse in a block: usual job -7.5 % instructions, about -5 % time */
 #ifdef __ANDROID__
     /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
     if (getenv("HV_TIMESCALE") && atoi(getenv("HV_TIMESCALE")) > 0) hv_android_cnt_mult = hv_android_cnt_mult / 100 * (uint64_t)atoi(getenv("HV_TIMESCALE"));
@@ -140,6 +142,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
     hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0;
     hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
+    hv_memfast = hv_knob[HV_K_MEMFAST] != 0;
     static uint64_t next_machine_id;
     m->id = __atomic_add_fetch(&next_machine_id, 1, __ATOMIC_RELAXED);
     if (hv_knob[HV_K_VCLOCK]) hv_vclock_init();
@@ -706,6 +709,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     cpu->sctlr_el1 = 0x30d00800;
     cpu->nkernel_fills = HV_KERNEL_FILLS + 1; /* nothing is logged yet: make every entry invalid */
     hv_tlb_flush(cpu);
+    hv_cpu_sync_tlb_base(cpu);
 }
 
 int hv_cpu_save(const HvCpu *cpu, HvStateBuf *b) {
@@ -869,5 +873,6 @@ int hv_cpu_load(HvCpu *cpu, HvStateReader *r, int dry_run) {
     cpu->excl_size = 0;
     cpu->excl_val[0] = 0;
     cpu->excl_val[1] = 0;
+    hv_cpu_sync_tlb_base(cpu);
     return 0;
 }

@@ -14,9 +14,9 @@ struct HvMachine;
    Invalid tags are HV_TLB_INVALID, which no address minus it brings near 0. */
 typedef struct HvTlbEntry {
     uint64_t read_tag;
+    int64_t addend;
     uint64_t write_tag;
     uint64_t exec_tag;
-    int64_t addend;
 } HvTlbEntry;
 
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
@@ -108,14 +108,15 @@ typedef struct HvCpu {
     uint64_t ret_miss_thunk; /* 0x568: hv_ret_miss_thunk */
     uint64_t ijc_miss_thunk; /* 0x570: hv_ijc_miss_thunk */
     uint64_t jit_base;       /* 0x578: m->jit.base */
-    /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
+    uint64_t tlb_base;       /* 0x580: active TLB table base (HV_MEMFAST), or 0 */
+    /* 0x600: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
     HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
-    char ret_pad[HV_CPU_RET_TAB - 0x580 - (HV_TLB_SIZE * 4 * 32)];
+    char ret_pad[HV_CPU_RET_TAB - 0x600 - (HV_TLB_SIZE * 4 * 32)];
     uint8_t ret_tab[HV_IJC_TABLES][HV_RET_TAB_BYTES];
 
     /* The rest is only touched by C. */
@@ -221,7 +222,8 @@ typedef struct HvCpu {
 #define HV_CPU_SPSEL       0x3fc
 #define HV_CPU_SP_EL1      0x398
 #define HV_CPU_IJC_TAB     0x440
-#define HV_CPU_TLB         0x580
+#define HV_CPU_TLB_BASE    0x580
+#define HV_CPU_TLB         0x600
 #define HV_CPU_RET_SALT    0x500
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
@@ -269,7 +271,12 @@ _Static_assert(offsetof(HvCpu, fpcr) == HV_CPU_FPCR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_base) == HV_CPU_TLB_BASE, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvTlbEntry, read_tag) == 0, "HvTlbEntry layout");
+_Static_assert(offsetof(HvTlbEntry, addend) == 8, "HvTlbEntry layout");
+_Static_assert(offsetof(HvTlbEntry, write_tag) == 16, "HvTlbEntry layout");
+_Static_assert(offsetof(HvTlbEntry, exec_tag) == 24, "HvTlbEntry layout");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
@@ -337,6 +344,11 @@ static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
     return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
 }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
+
+extern int hv_memfast;
+static inline void hv_cpu_sync_tlb_base(HvCpu *cpu) {
+    cpu->tlb_base = hv_memfast ? (uint64_t)(uintptr_t)hv_tlb_ent(cpu, 0, hv_tlb_table(cpu, cpu->el)) : 0;
+}
 
 /* What SCTLR_EL1 holds after `v` is written to it: without AArch32 at EL0 (as on every Apple chip) ITD and
    SED (bits 7, 8) are always 1 and CP15BEN (bit 5) is always 0. macOS 13 compares the register with that
