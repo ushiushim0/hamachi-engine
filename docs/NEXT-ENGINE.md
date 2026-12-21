@@ -185,3 +185,16 @@ a record of every display it ever saw in /Library/Caches/ColorSync/com.apple.col
 request, 2.1 s of CPU in 40 s at idle (0.03 s with the list removed), and 20 % more instructions, 9 % more cycles while apps open. The seconds until the apps are open did not change. Records already there stay:
 `sudo rm /Library/Caches/ColorSync/com.apple.colorsync.devices` in the Mac clears them (tried on a throw-away disk). 15.6's driver has no such field; which version brought it is not known.
 +0x60 = 1 in that page leaves the UUID out, and 27.2 then shows nothing.
+
+## Code made ahead on a miss (HV_AHEAD, 2026-12-21)
+
+A first launch is about 38 % translation (see above). HV_AHEAD=n: a miss also translates up to n statically known successors
+in the same page (fall-through, B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ; breadth first), chained to each other while still private,
+one cache clean and one publish for all; a raced write or a flush throws the whole batch away. Always on now: one clean instead
+of two for a block's hot and cold parts and for a chained site with its conditional branch.
+
+Fold7, cold launches (all translations thrown away before each; Calculator + TextEdit + System Settings, 3 rounds interleaved):
+0: 12.89 s, 2: 11.65, **4: 11.48 (-11 %)**, 8: 12.04, 16: 12.29. The usual job: 0: 43.2 s, 4: 43.0, 2: 44.9, 8: +2.5 % with
+5 % more cycles and 16 % more L1I misses. Only ~8 % of the blocks made ahead are reached (a lower bound). Default 4.
+Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
+wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
