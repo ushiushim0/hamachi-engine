@@ -57,6 +57,7 @@ static void knobs_init(void) {
        up for good: up to 18 million lookups a second on the Fold7 (2026-12-21), 80-95 % of them for that. Same measure: 45.3 s
        against 47.0 s, 5 % fewer cycles (3 runs each, every one with it better than every one without). */
     if (!getenv("HV_XREFILL")) hv_knob[HV_K_XREFILL] = 1;
+    if (!getenv("HV_AHEAD")) hv_knob[HV_K_AHEAD] = 4; /* a miss also translates up to 4 successors in its page: first launches -11 %, the usual job the same (8: -10 % and +2.5 %) */
 #ifdef __ANDROID__
     /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
     if (getenv("HV_TIMESCALE") && atoi(getenv("HV_TIMESCALE")) > 0) hv_android_cnt_mult = hv_android_cnt_mult / 100 * (uint64_t)atoi(getenv("HV_TIMESCALE"));

@@ -170,7 +170,7 @@ int main(void) {
     for (int i = 0; i < 2; i++) {
         const TestProgram *p = smc_progs[i];
         size_t len = (const char *)p->end - (const char *)p->start + 4;
-        memcpy(code, p->start, len);
+        hv_phys_write(&m, ADDR(code), p->start, (unsigned)len); /* as the guest would: blocks made from the last program go */
         TestProgram copy = {p->name, NULL, code, code + ((const char *)p->end - (const char *)p->start)};
         if (!run(&copy, &c, 0)) check(p->name, "1 then 2 after patching", c.x[1], 3);
     }
@@ -180,6 +180,10 @@ int main(void) {
     {
         static const uint32_t w[] = {0xb4000089 /* cbz x9, 4f */, 0xd2800120 /* mov x0, #9 */, 0x14000006 /* b end */, 0xd503201f,
                                      0xd2800020 /* 4: mov x0, #1 */, 0x14000003 /* b end */, 0xd503201f, 0xd503201f, 0xd503201f /* end */};
+        /* Which blocks exist is part of the set-up (the write "found none" at 4:): none made ahead (HV_AHEAD would
+           make 4: in "the other way", before that write began, and a real write would then drop it). */
+        int ahead = hv_knob[HV_K_AHEAD];
+        hv_knob[HV_K_AHEAD] = 0;
         HvRam *r = hv_ram_lookup(&m, ADDR(code));
         hv_phys_write(&m, ADDR(code), w, sizeof w);
         TestProgram race = {"raced", NULL, code, code + 32};
@@ -198,6 +202,7 @@ int main(void) {
         *at = 0xd2800080; /* mov x0, #4 */
         r->code_wend[0]++;
         if (!run(&race, &c, 0)) check("raced", "after that write", c.x[0], 4);
+        hv_knob[HV_K_AHEAD] = ahead;
     }
 
     printf("%d checks, %d failures\n", checks, failures);
