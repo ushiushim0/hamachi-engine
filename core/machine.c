@@ -1,4 +1,5 @@
 #include "machine.h"
+#include "codekeep.h"
 
 #include <mach/mach_time.h>
 #include <sched.h>
@@ -28,7 +29,7 @@ int hv_far_adrp;
 int hv_cold_small;
 int hv_memfast;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD", "HV_MEMFAST"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD", "HV_MEMFAST", "HV_ITOUCH", "HV_TLBI_WAIT", "HV_FALLTHRU", "HV_WARM", "HV_WARM_TRACE"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -59,6 +60,8 @@ static void knobs_init(void) {
        against 47.0 s, 5 % fewer cycles (3 runs each, every one with it better than every one without). */
     if (!getenv("HV_XREFILL")) hv_knob[HV_K_XREFILL] = 1;
     if (!getenv("HV_AHEAD")) hv_knob[HV_K_AHEAD] = 4; /* a miss also translates up to 4 successors in its page: first launches -11 %, the usual job the same (8: -10 % and +2.5 %) */
+    /* HV_WARM=48 (off): blocks at most that a miss makes from the list of what ran in earlier starts (warm.c). It halves the misses, but neither first
+       launches nor a start got quicker by it (Fold7, 2026-12-22, docs/NEXT-ENGINE.md). */
     if (!getenv("HV_MEMFAST")) hv_knob[HV_K_MEMFAST] = 1; /* one LDP for tag and addend, TLB base in x27, page reuse in a block: usual job -7.5 % instructions, about -5 % time */
 #ifdef __ANDROID__
     /* HV_TIMESCALE=percent (testing): the guest's clock, and every wait measured on it, at this share of real time. */
@@ -96,7 +99,8 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes) {
        were ignored and HV_SWITCH_FLUSH's default (2) was off. */
     knobs_init();
     memset(m, 0, sizeof *m);
-    if (hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
+    m->fix = hv_fix_wanted && hv_jit_region_open_at(&m->jit, jit_bytes, HV_FIX_JIT) == 0;
+    if (!m->fix && hv_jit_region_open(&m->jit, jit_bytes) != 0) return -1;
     return init_rest(m);
 }
 
@@ -108,13 +112,18 @@ int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes) {
 }
 
 int hv_cold_small_alloc(HvMachine *m) {
-    if (!m->slot_target) m->slot_target = calloc(m->max_slots, sizeof *m->slot_target);
-    if (!m->cold_sites) m->cold_sites = calloc(m->max_cold_sites, sizeof(HvColdSite));
-    if (!m->grp_patches) m->grp_patches = calloc(HV_MAX_GRP_PATCHES, sizeof *m->grp_patches);
+    if (!m->slot_target) m->slot_target = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_target, 1);
+    if (!m->cold_sites) m->cold_sites = hv_tab_alloc(m, m->max_cold_sites, sizeof(HvColdSite), 1);
+    if (!m->grp_patches) m->grp_patches = hv_tab_alloc(m, HV_MAX_GRP_PATCHES, sizeof *m->grp_patches, 1);
     if (!m->slot_target || !m->cold_sites || !m->grp_patches) return -1;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) m->cpus[i]->slot_target_ptr = (uint64_t)(uintptr_t)m->slot_target;
     return 0;
+}
+
+void hv_machine_new_id(HvMachine *m) {
+    static uint64_t next_machine_id;
+    m->id = __atomic_add_fetch(&next_machine_id, 1, __ATOMIC_RELAXED);
 }
 
 static int init_rest(HvMachine *m) {
@@ -143,8 +152,14 @@ static int init_rest(HvMachine *m) {
     hv_cold_small = hv_knob[HV_K_COLD_SMALL] != 0;
     hv_far_adrp = (hv_knob[HV_K_FAR_ADRP] != 0) || hv_cold_small;
     hv_memfast = hv_knob[HV_K_MEMFAST] != 0;
-    static uint64_t next_machine_id;
-    m->id = __atomic_add_fetch(&next_machine_id, 1, __ATOMIC_RELAXED);
+    hv_machine_new_id(m);
+    if (m->fix) { /* translated code reads the guest's clock too */
+        uint64_t *at = hv_tab_alloc(m, 1, 4096, 0);
+        if (!at) return -1;
+        at[0] = hv_counter_offset;
+        *(HvVclock *)(void *)&at[8] = hv_vclock;
+        hv_counter_offset_at = &at[0], hv_vclock_at = (HvVclock *)(void *)&at[8];
+    }
     if (hv_knob[HV_K_VCLOCK]) hv_vclock_init();
     /* As many blocks as the region holds (a block is at least ~160 bytes of
        code), so the region filling, not this table, is what flushes; two
@@ -154,18 +169,18 @@ static int init_rest(HvMachine *m) {
     m->max_slots = m->max_blocks * 2;
     m->max_cold_sites = m->max_blocks * 2;
     if (hv_cold_small && hv_cold_small_alloc(m) != 0) return -1;
-    m->blocks = calloc(m->max_blocks, sizeof(HvBlock));
+    m->blocks = hv_tab_alloc(m, m->max_blocks, sizeof(HvBlock), 1);
     if (!m->blocks) return -1;
     m->stop_pc = ~0ull;
     m->stop_pc2 = ~0ull;
     m->chain = 1;
-    m->slots = calloc(m->max_slots, sizeof *m->slots);
-    m->slot_site = calloc(m->max_slots, sizeof *m->slot_site);
-    m->slot_stub = calloc(m->max_slots, sizeof *m->slot_stub);
-    m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
-    m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
-    m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
-    m->xnext = calloc(m->max_slots, sizeof *m->xnext);
+    m->slots = hv_tab_alloc(m, m->max_slots, sizeof *m->slots, 1);
+    m->slot_site = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_site, 1);
+    m->slot_stub = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_stub, 1);
+    m->slot_cond = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_cond, 1);
+    m->slot_xa = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_xa, 1);
+    m->slot_xpa = hv_tab_alloc(m, m->max_slots, sizeof *m->slot_xpa, 1);
+    m->xnext = hv_tab_alloc(m, m->max_slots, sizeof *m->xnext, 1);
     if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->xnext) return -1;
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
@@ -174,6 +189,7 @@ static int init_rest(HvMachine *m) {
     pthread_mutexattr_settype(&ra, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&m->dev_mu, &ra);
     pthread_mutex_init(&m->tr_mu, NULL);
+    pthread_mutex_init(&m->prot_mu, NULL);
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
@@ -398,27 +414,12 @@ void hv_machine_wake(HvMachine *m) {
 
 void hv_machine_free(HvMachine *m) {
     hv_jit_region_close(&m->jit);
-    for (int i = 0; i < m->nram; i++) {
-        free(m->ram[i].code_pages);
-        free(m->ram[i].page_gen);
-        free(m->ram[i].xhead);
-        free(m->ram[i].cva);
-    }
-    free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
     }
-    free(m->slots);
-    free(m->slot_site);
-    free(m->slot_stub);
-    free(m->slot_cond);
-    free(m->slot_xa);
-    free(m->slot_xpa);
-    free(m->xnext);
-    free(m->slot_target);
-    free(m->cold_sites);
-    free(m->grp_patches);
+    hv_clock_home();
+    hv_tab_free_all(m);
 }
 
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
@@ -436,18 +437,18 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     r->pages_log2 = 0;
     while ((1ull << r->pages_log2) < pages) r->pages_log2++;
     /* A power of two, so translated code bounds-checks a page index with one shift (IC IVAU). */
-    r->code_pages = calloc((size_t)1 << r->pages_log2, 1);
+    r->code_pages = hv_tab_alloc(m, (size_t)1 << r->pages_log2, 1, 1);
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
-    r->page_gen = calloc(pages, sizeof *r->page_gen);
+    r->page_gen = hv_tab_alloc(m, pages, sizeof *r->page_gen, 1);
     r->npages = pages;
-    r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
-    r->ijc_va = calloc(pages, sizeof *r->ijc_va);
-    r->xhead = calloc(pages, sizeof *r->xhead);
-    r->cva = calloc(pages, sizeof *r->cva);
-    r->code_mask = calloc(pages, sizeof *r->code_mask);
-    r->code_wstart = calloc(pages, sizeof *r->code_wstart);
-    r->code_wend = calloc(pages, sizeof *r->code_wend);
-    r->code_spared = calloc(pages, sizeof *r->code_spared);
+    r->whint = hv_tab_alloc(m, pages * HV_MAX_CPUS, sizeof *r->whint, 0);
+    r->ijc_va = hv_tab_alloc(m, pages, sizeof *r->ijc_va, 0);
+    r->xhead = hv_tab_alloc(m, pages, sizeof *r->xhead, 1);
+    r->cva = hv_tab_alloc(m, pages, sizeof *r->cva, 1);
+    r->code_mask = hv_tab_alloc(m, pages, sizeof *r->code_mask, 1);
+    r->code_wstart = hv_tab_alloc(m, pages, sizeof *r->code_wstart, 1);
+    r->code_wend = hv_tab_alloc(m, pages, sizeof *r->code_wend, 1);
+    r->code_spared = hv_tab_alloc(m, pages, sizeof *r->code_spared, 1);
     return r->code_pages && r->page_gen && r->whint && r->ijc_va && r->xhead && r->cva && r->code_mask && r->code_wstart && r->code_wend && r->code_spared ? 0 : -1;
 }
 
@@ -551,10 +552,98 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     hv_machine_kick_all(m);
 }
 
+/* What a page holds, so that a change shows: each word changes its lane's sum one to one. */
+uint64_t hv_page_sum(const uint8_t *page) {
+    const uint64_t *w = (const uint64_t *)(const void *)page;
+    uint64_t a = 1, b = 2, c = 3, d = 4;
+    const uint64_t K = 0x9e3779b97f4a7c15ull;
+    for (size_t i = 0; i < (1u << HV_TLB_PAGE_BITS) / 8; i += 4) {
+        a = (a ^ __atomic_load_n(w + i, __ATOMIC_RELAXED)) * K;
+        b = (b ^ __atomic_load_n(w + i + 1, __ATOMIC_RELAXED)) * K;
+        c = (c ^ __atomic_load_n(w + i + 2, __ATOMIC_RELAXED)) * K;
+        d = (d ^ __atomic_load_n(w + i + 3, __ATOMIC_RELAXED)) * K;
+    }
+    return a ^ (b << 16 | b >> 48) ^ (c << 32 | c >> 32) ^ (d << 48 | d >> 16);
+}
+
+static void code_protect(HvMachine *m, HvCpu *self, HvRam *ram, uint64_t pg);
+
+void hv_code_protect(HvMachine *m, HvCpu *self, HvRam *ram, uint64_t pg) {
+    /* One CPU at a time, and the others wait for it: a page is safe to read only once every TLB has been seen to. */
+    pthread_mutex_lock(&m->prot_mu);
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE) != HV_CODE_PAGE) {
+        __atomic_store_n(&ram->code_pages[pg], HV_CODE_PAGE_SOON, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
+        code_protect(m, self, ram, pg);
+        uint8_t soon = HV_CODE_PAGE_SOON; /* or 0 by now: written meanwhile, so what is made from it is out of date already */
+        __atomic_compare_exchange_n(&ram->code_pages[pg], &soon, HV_CODE_PAGE, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&m->prot_mu);
+}
+
+static void code_protect(HvMachine *m, HvCpu *self, HvRam *ram, uint64_t pg) {
+    m->stats.code_protects++;
+    uint32_t could = 0; /* CPUs whose translated code could write it until now */
+    for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
+        if (m->cpus[i] && hv_tlb_protect_code_page(m->cpus[i], ram, pg) && m->cpus[i] != self) could |= 1u << i;
+    if (!could) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    /* A parked CPU has no store under way, those it made were there before active went, and it sees its tag gone when it
+       is back (unpark: active, then stw_active, then the TLB). It must not be asked either: it can sleep for milliseconds,
+       and the pages that become code meanwhile would fill its list. */
+    for (int i = 0; i < m->ncpus; i++)
+        if ((could >> i & 1) && !__atomic_load_n(&m->cpus[i]->pc_state->active, __ATOMIC_SEQ_CST)) could &= ~(1u << i);
+    if (!could) return;
+    uint64_t sum = hv_page_sum(ram->host + (pg << HV_TLB_PAGE_BITS)); /* before the caller reads its code */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    for (int i = 0; i < m->ncpus; i++) {
+        if (!(could >> i & 1)) continue;
+        HvPerCpu *p = m->cpus[i]->pc_state;
+        const uint32_t max = sizeof p->code_check / sizeof p->code_check[0];
+        pthread_mutex_lock(&p->req_mu);
+        if (p->ncode_check < max) {
+            p->code_check[p->ncode_check].ram = ram;
+            p->code_check[p->ncode_check].pg = pg;
+            p->code_check[p->ncode_check].sum = sum;
+        }
+        if (p->ncode_check <= max) __atomic_store_n(&p->ncode_check, p->ncode_check + 1, __ATOMIC_SEQ_CST);
+        pthread_mutex_unlock(&p->req_mu);
+        __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+        __asm__ volatile("sev" ::: "memory");
+        if (!__atomic_load_n(&p->active, __ATOMIC_SEQ_CST)) hv_cpu_wake(m->cpus[i]); /* asleep by now: not milliseconds later */
+    }
+}
+
+void hv_code_checks(HvCpu *cpu) {
+    HvPerCpu *p = cpu->pc_state;
+    HvMachine *m = cpu->m;
+    if (!__atomic_load_n(&p->ncode_check, __ATOMIC_SEQ_CST)) return; /* after active went, for a CPU that parks */
+    __typeof__(p->code_check[0]) q[16];
+    const uint32_t max = sizeof p->code_check / sizeof p->code_check[0];
+    for (uint32_t n, left = 1; left;) { /* the last ones first, a few at a time: the lock is not held for the sums */
+        pthread_mutex_lock(&p->req_mu);
+        left = p->ncode_check;
+        if (left > max) {
+            __atomic_fetch_or(&m->flush_pending, 1, __ATOMIC_SEQ_CST), left = max;
+            hv_machine_kick_all(m);
+        }
+        n = left < 16 ? left : 16;
+        left -= n;
+        memcpy(q, &p->code_check[left], n * sizeof q[0]);
+        __atomic_store_n(&p->ncode_check, left, __ATOMIC_RELAXED);
+        pthread_mutex_unlock(&p->req_mu);
+        for (uint32_t i = 0; i < n; i++) {
+            if (hv_page_sum(q[i].ram->host + (q[i].pg << HV_TLB_PAGE_BITS)) == q[i].sum) continue;
+            m->stats.code_late++;
+            hv_invalidate_code(m, q[i].ram->pa + (q[i].pg << HV_TLB_PAGE_BITS));
+        }
+    }
+}
+
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || !len || pa + len - r->pa > r->size) return;
     uint64_t first = (pa - r->pa) >> HV_TLB_PAGE_BITS, last = (pa + len - 1 - r->pa) >> HV_TLB_PAGE_BITS;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); /* the data, then the look: a page that becomes code meanwhile sees the data or is seen here */
     for (uint64_t pg = first; pg <= last; pg++)
         if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
 }
@@ -636,7 +725,13 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->access_pc);
         }
         ram_store(r->host + off, buf, len);
-        if (counted) __atomic_add_fetch(&r->code_wend[first], 1, __ATOMIC_SEQ_CST);
+        if (counted) {
+            __atomic_add_fetch(&r->code_wend[first], 1, __ATOMIC_SEQ_CST);
+        } else { /* a page that became code since the look above */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            for (uint64_t pg = first; pg <= last; pg++)
+                if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_RELAXED)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
+        }
         return 0;
     }
     HvMmio *d = hv_mmio_lookup(m, pa);

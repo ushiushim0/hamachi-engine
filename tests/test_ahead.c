@@ -7,12 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "dispatch.h"
 #include "machine.h"
+#include "codekeep.h"
+#include <sys/mman.h>
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "warm.h"
 
 #define RAM_PA   0x80000000ull
 #define RAM_SIZE (16u << 20)
@@ -666,6 +670,326 @@ static void test_share_dual_va(void) {
     }
 }
 
+/* ---- Test 6: HV_WARM: the list of a stopped machine's translations, made again after a resume ---- */
+#define WARM_FILE "warm-test.code"
+static uint64_t warm_pa = RAM_PA + 0x900000;
+enum { WARM_PAGES = 64, WARM_BLOCKS = 32 };
+
+static uint64_t warm_program(void) { /* 2,048 blocks, each adds 1 to x0, through 64 pages */
+    for (int p = 0; p < WARM_PAGES; p++) {
+        uint32_t *c = ram_w(warm_pa + (uint64_t)p * PG16);
+        memset(c, 0, PG16);
+        for (int b = 0; b < WARM_BLOCKS; b++) {
+            c[b * 64] = add_imm(0, 0, 1);
+            c[b * 64 + 1] = br_b(b + 1 < WARM_BLOCKS ? 63 : (int32_t)(PG16 / 4) - (WARM_BLOCKS - 1) * 64 - 1);
+        }
+        c[63] = (uint32_t)p; /* no two alike */
+    }
+    ram_w(warm_pa)[40] = 0xd53be041u; /* mrs x1, cntvct_el0: warm_counter */
+    ram_w(warm_pa)[41] = br_b((int32_t)(WARM_PAGES * (PG16 / 4)) - 41);
+    return warm_pa + (uint64_t)WARM_PAGES * PG16;
+}
+
+static void warm_run(const char *lbl, int el, uint64_t want) {
+    g_cpu0->el = (uint32_t)el;
+    g_cpu0->pc = warm_pa;
+    g_cpu0->x[0] = 0;
+    check_eq(lbl, (uint64_t)hv_run(g_cpu0), HV_EXIT_HALT);
+    check_eq(lbl, g_cpu0->x[0], want);
+}
+
+static uint64_t warm_counter(void) { /* the guest's clock, as translated code reads it */
+    g_cpu0->el = 1;
+    g_cpu0->pc = warm_pa + 160;
+    check_eq("counter", (uint64_t)hv_run(g_cpu0), HV_EXIT_HALT);
+    return g_cpu0->x[1];
+}
+
+static void *warm_writer(void *unused) { /* rewrites an instruction with itself, so blocks are dropped but stay right */
+    (void)unused;
+    for (uint32_t k = 0; !__atomic_load_n(&g_race_stop, __ATOMIC_RELAXED); k++) {
+        uint32_t insn = add_imm(0, 0, 1);
+        hv_phys_write(g_m, warm_pa + (k % WARM_PAGES) * PG16 + (k % WARM_BLOCKS) * 256, &insn, 4);
+    }
+    return NULL;
+}
+
+static void *warm_saver(void *unused) {
+    (void)unused;
+    while (!__atomic_load_n(&g_race_stop, __ATOMIC_RELAXED)) hv_warm_save(g_m, WARM_FILE ".2");
+    return NULL;
+}
+
+static void warm_again(void) { /* another start with the list */
+    hv_machine_reset_after_load(g_m);
+    check_eq("list_load", (uint64_t)hv_warm_load(g_m, WARM_FILE), 0);
+    g_m->stats.lookup_misses = g_m->stats.streams = g_m->stats.streamed = 0, g_m->stats_interval = 1000;
+}
+
+static void test_warm(void) {
+    const uint64_t want = WARM_PAGES * WARM_BLOCKS, first_pa = warm_pa;
+    char lbl[64];
+    for (int el = 0; el <= 1; el++)
+        for (int ai = 0; ai < 3; ai++) {
+            uint64_t stop = warm_program();
+            snprintf(lbl, sizeof lbl, "list_el%d_ahead%d", el, ahead_vals[ai]);
+            reset_machine_1cpu(ahead_vals[ai], 1, 0, 4, 25, 2, 0, 0);
+            g_m->stop_pc = stop;
+            hv_knob[HV_K_WARM] = 48;
+            warm_run(lbl, el, want);
+            check_eq("list_save", (uint64_t)hv_warm_save(g_m, WARM_FILE), 0);
+            for (int big = 8; big <= 48; big += 40) {
+                hv_knob[HV_K_WARM] = big;
+                warm_again();
+                check_eq("list_starts", g_m->warm ? g_m->warm->nstarts : 0, want);
+                check_eq("list_certain", g_m->warm ? g_m->warm->ncertain : 0, want);
+                uint32_t bad = 0; /* they run one after the other, so they are kept in that order */
+                for (uint32_t k = 0; g_m->warm && k < g_m->warm->nstarts; k++) {
+                    uint32_t st = g_m->warm->start[k];
+                    bad += g_m->warm->page[st >> HV_WARM_WORD_BITS].pg != ((warm_pa - RAM_PA) >> 14) + k / WARM_BLOCKS || (st & ((1u << HV_WARM_WORD_BITS) - 1)) != k % WARM_BLOCKS * 64;
+                }
+                check_eq("list_order", bad, 0);
+                warm_run(lbl, el, want);
+                check_eq("list_misses", g_m->stats.lookup_misses <= want / (uint64_t)big + 8, 1);
+                check_eq("list_made", g_m->stats.streamed, want);
+                /* the list this start leaves: the same */
+                check_eq("list_save_again", (uint64_t)hv_warm_save(g_m, WARM_FILE ".2"), 0);
+                hv_machine_reset_after_load(g_m);
+                check_eq("list_load_again", (uint64_t)hv_warm_load(g_m, WARM_FILE ".2"), 0);
+                check_eq("list_again", g_m->warm ? (uint64_t)g_m->warm->nstarts << 32 | g_m->warm->npages : 0, want << 32 | WARM_PAGES);
+                /* one that ran nothing leaves what it had */
+                check_eq("list_save_idle", (uint64_t)hv_warm_save(g_m, WARM_FILE ".2"), 0);
+                hv_machine_reset_after_load(g_m);
+                check_eq("list_load_idle", (uint64_t)hv_warm_load(g_m, WARM_FILE ".2"), 0);
+                check_eq("list_idle", g_m->warm ? (uint64_t)g_m->warm->nstarts << 32 | g_m->warm->ncertain : 0, want << 32 | want);
+                /* other code than then in two pages: what runs is what is there now */
+                for (int b = 0; b < WARM_BLOCKS; b++) ram_w(warm_pa + 7 * PG16)[b * 64] = add_imm(0, 0, 3);
+                memset(ram_w(warm_pa + 5 * PG16) + 1, 0xff, 8); /* and what is no code does no harm unless it runs */
+                ram_w(warm_pa + 5 * PG16)[0] = br_b(64);
+                warm_again();
+                warm_run("list_other", el, want + 2 * WARM_BLOCKS - 1);
+                /* the same code, elsewhere */
+                memset(ram_w(warm_pa), 0, WARM_PAGES * PG16);
+                warm_pa = first_pa + 3 * PG16;
+                g_m->stop_pc = warm_program();
+                warm_again();
+                warm_run("list_moved", el, want);
+                check_eq("list_moved_misses", g_m->stats.lookup_misses <= want / (uint64_t)big + 8, 1);
+                memset(ram_w(warm_pa), 0, WARM_PAGES * PG16);
+                warm_pa = first_pa;
+                g_m->stop_pc = warm_program();
+                /* while the pages are written, and while lists are */
+                for (int saver = 0; saver < 2; saver++) {
+                    warm_again();
+                    __atomic_store_n(&g_race_stop, 0, __ATOMIC_RELAXED);
+                    pthread_t wt;
+                    pthread_create(&wt, NULL, saver ? warm_saver : warm_writer, NULL);
+                    for (int k = 0; k < 6; k++) warm_run(saver ? "list_saver" : "list_race", el, want);
+                    __atomic_store_n(&g_race_stop, 1, __ATOMIC_RELAXED);
+                    pthread_join(wt, NULL);
+                }
+                /* more than the segments hold (32 KB a block): flushed on the way, by a CPU that waits for the saver */
+                reset_machine_1cpu(ahead_vals[ai], 1, 0, 4, 25, 2, 8192, 0);
+                g_m->stop_pc = stop;
+                hv_warm_load(g_m, WARM_FILE);
+                warm_run("list_overflow", el, want);
+                __atomic_store_n(&g_race_stop, 0, __ATOMIC_RELAXED);
+                pthread_t wt;
+                pthread_create(&wt, NULL, warm_saver, NULL);
+                for (int k = 0; k < 3; k++) warm_run("list_overflow_saver", el, want);
+                __atomic_store_n(&g_race_stop, 1, __ATOMIC_RELAXED);
+                pthread_join(wt, NULL);
+                reset_machine_1cpu(ahead_vals[ai], 1, 0, 4, 25, 2, 0, 0);
+                g_m->stop_pc = stop;
+            }
+        }
+
+    /* two CPUs run all of it at once */
+    for (int k = 0; k < 8; k++) {
+        uint64_t stop = warm_program();
+        reset_machine_1cpu(4, 1, 0, 4, 25, 2, 0, 0);
+        g_m->ncpus = 2;
+        g_m->cpus[1] = g_cpu1;
+        hv_cpu_reset_index(g_cpu1, g_m, 1);
+        hv_machine_reset_after_load(g_m);
+        g_m->stop_pc = stop;
+        hv_warm_load(g_m, WARM_FILE);
+        g_cpu0->pc = g_cpu1->pc = warm_pa;
+        g_cpu0->x[0] = g_cpu1->x[0] = 0;
+        g_cpu0->el = g_cpu1->el = 1;
+        ThreadArg a0 = {g_cpu0, -1}, a1 = {g_cpu1, -1};
+        pthread_t t0, t1;
+        pthread_create(&t0, NULL, run_cpu_thread, &a0);
+        pthread_create(&t1, NULL, run_cpu_thread, &a1);
+        pthread_join(t0, NULL);
+        pthread_join(t1, NULL);
+        check_eq("list_2cpu_rc", (uint64_t)(a0.rc == HV_EXIT_HALT && a1.rc == HV_EXIT_HALT), 1);
+        check_eq("list_2cpu_x0", g_cpu0->x[0], want);
+        check_eq("list_2cpu_x1", g_cpu1->x[0], want);
+    }
+
+    /* a file that is damaged, cut short, or not there */
+    FILE *f = fopen(WARM_FILE, "r+b");
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    for (long at = 0; at < len; at += at < 64 ? 1 : 997) {
+        fseek(f, at, SEEK_SET);
+        int ch = fgetc(f);
+        fseek(f, at, SEEK_SET), fputc(ch ^ 0x10, f), fflush(f);
+        if (at >= 20 && at < 24) ; /* the header's unused word */
+        else if (hv_warm_load(g_m, WARM_FILE) != -1 || g_m->warm) check_eq("list_damaged", (uint64_t)at, ~0ull);
+        fseek(f, at, SEEK_SET), fputc(ch, f), fflush(f);
+    }
+    check_eq("list_whole", (uint64_t)hv_warm_load(g_m, WARM_FILE), 0);
+    check_eq("list_cut", (uint64_t)(ftruncate(fileno(f), len - 2) == 0 && hv_warm_load(g_m, WARM_FILE) == -1), 1);
+    fclose(f);
+    unlink(WARM_FILE), unlink(WARM_FILE ".2");
+    check_eq("list_gone", (uint64_t)(int64_t)hv_warm_load(g_m, WARM_FILE), (uint64_t)-1);
+
+    /* the shared region and the kernel, each slid by something else than at the start before, their pages elsewhere */
+    for (int round = 0; round < 3; round++) {
+        pt_next = 0x700000;
+        uint64_t r0 = alloc_pt(), r1 = alloc_pt(), slide = (uint64_t)round * 5 * PG16;
+        const uint64_t va = 0x180004000ull + slide, va_vec = 0xffffff8000000000ull + slide * 2, pa = RAM_PA + 0x800000 + slide * 4, pa_vec = RAM_PA + 0x810000 + slide * 4;
+        memset(ram + 0x800000, 0, 0x200000);
+        map_page(r0, 14, 48, va, 3, pa | PAGE | AF | AP(1));
+        map_page(r0, 14, 48, va + PG16, 3, (pa + PG16) | PAGE | AF | AP(1));
+        map_page(r1, 14, 39, va_vec, 3, pa_vec | PAGE | AF | AP(0));
+        ram_w(pa)[0] = add_imm(0, 0, 5);
+        ram_w(pa)[1] = br_b((int32_t)(PG16 / 4 - 1));
+        ram_w(pa + PG16)[0] = add_imm(0, 0, 6);
+        ram_w(pa + PG16)[1] = svc_insn();
+        ram_w(pa_vec + 0x400)[0] = br_b(0x100);
+        reset_machine_1cpu(0, 1, 0, 4, 25, 2, 0, 1);
+        g_cpu0->ttbr0_el1 = r0;
+        g_cpu0->ttbr1_el1 = r1;
+        g_cpu0->tcr_el1 = 16 | (2u << 14) | (25u << 16) | (1u << 30) | (5ull << 32);
+        g_cpu0->mair_el1 = 0xff;
+        g_cpu0->vbar_el1 = va_vec;
+        g_cpu0->sctlr_el1 |= 1;
+        g_m->stop_pc = va_vec + 0x800;
+        if (round) check_eq("list_sr_load", (uint64_t)hv_warm_load(g_m, WARM_FILE), 0);
+        g_m->stats.streamed = 0, g_m->stats.lookup_misses = 0, g_m->stats_interval = 1000;
+        for (int k = 0; k < 3; k++) {
+            g_cpu0->el = 0;
+            g_cpu0->pc = va;
+            g_cpu0->x[0] = 1;
+            check_eq("list_sr_rc", (uint64_t)hv_run(g_cpu0), HV_EXIT_HALT);
+            check_eq("list_sr_x0", g_cpu0->x[0], 12);
+        }
+        if (!round) check_eq("list_sr_save", (uint64_t)hv_warm_save(g_m, WARM_FILE), 0);
+        else check_eq("list_sr_made", g_m->stats.streamed, 3);
+        check_eq("list_sr_misses", g_m->stats.lookup_misses, round ? 2 : 3); /* the handler's page: nothing says where the kernel is until it runs */
+        g_m->stats_interval = 0;
+    }
+    unlink(WARM_FILE);
+    hv_warm_drop(g_m);
+}
+
+#define CODE_FILE WARM_FILE ".code"
+
+/* A machine like a new process's: made anew, its RAM and tables at the fixed addresses. */
+static HvMachine *fixed_machine(uint8_t *ram0, uint8_t *copy) {
+    if (g_m->ncpus) hv_machine_free(g_m);
+    if (ram0) munmap(ram0, RAM_SIZE);
+    memset(g_m, 0, sizeof *g_m);
+    hv_fix_wanted = 1;
+    ram = hv_fix_map(HV_FIX_RAM, RAM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1);
+    if (ram == MAP_FAILED || hv_machine_init(g_m, 64u << 20) != 0 || hv_machine_add_ram(g_m, RAM_PA, RAM_SIZE, ram, 0) != 0) return NULL;
+    if (copy) memcpy(ram, copy, RAM_SIZE);
+    return g_m;
+}
+
+static void test_code_keep(void) {
+    const uint64_t want = WARM_PAGES * WARM_BLOCKS;
+    uint8_t key[32] = {1, 2, 3}, other[32] = {1, 2, 4}, *copy = malloc(RAM_SIZE);
+    if (!fixed_machine(NULL, NULL)) {
+        check_eq("keep_fixed_machine", 0, 1);
+        return;
+    }
+    check_eq("keep_fix", (uint64_t)g_m->fix, 1);
+    check_eq("keep_code_at", (uint64_t)(uintptr_t)g_m->jit.base, HV_FIX_JIT);
+    for (int el = 0; el <= 1; el++)
+        for (int kpct = 0; kpct <= 25; kpct += 25) {
+            uint64_t stop = warm_program();
+            reset_machine_1cpu(4, 1, 0, 4, kpct, 2, 0, 0);
+            hv_knob[HV_K_WARM] = 0;
+            g_m->stop_pc = stop;
+            hv_counter_offset = 0x1234;
+            g_m->stats_interval = 1000;
+            warm_run("keep_first", el, want);
+            for (int k = 0; k < 3; k++) warm_run("keep_again", el, want);
+            hv_clock_clear_offset(); /* a first start: the guest's counter is the host's */
+            uint64_t before = hv_counter(), read = warm_counter();
+            check_eq("keep_counter", read >= before && read - before < 24000000ull * 60, 1);
+            const int blocks = g_m->nblocks;
+            check_eq("keep_save", (uint64_t)(int64_t)hv_code_save(g_m, CODE_FILE, key), 0);
+            memcpy(copy, ram, RAM_SIZE);
+            /* a new process: nothing is translated again, not a single miss of the block table */
+            if (!fixed_machine(ram, copy)) {
+                check_eq("keep_second_machine", 0, 1);
+                return;
+            }
+            reset_machine_1cpu(4, 1, 0, 4, kpct, 2, 0, 0);
+            hv_knob[HV_K_WARM] = 0;
+            g_m->stop_pc = stop;
+            hv_machine_reset_after_load(g_m);
+            check_eq("keep_other_key", (uint64_t)(int64_t)hv_code_load(g_m, CODE_FILE, other), (uint64_t)-1);
+            hv_knob[HV_K_AHEAD] = 0;
+            check_eq("keep_other_knob", (uint64_t)(int64_t)hv_code_load(g_m, CODE_FILE, key), (uint64_t)-1);
+            hv_knob[HV_K_AHEAD] = 4;
+            check_eq("keep_load", (uint64_t)(int64_t)hv_code_load(g_m, CODE_FILE, key), 0);
+            check_eq("keep_blocks", (uint64_t)g_m->nblocks, (uint64_t)blocks);
+            const uint64_t then = before + 24000000ull * 86400 * 365; /* resumed: the guest's counter is another than the host's */
+            hv_clock_set(then, 256);
+            g_m->stats_interval = 1000;
+            g_m->stats.translations = 0;
+            warm_run("keep_loaded", el, want);
+            read = warm_counter();
+            check_eq("keep_counter_moved", read >= then && read - then < 24000000ull * 60, 1);
+            check_eq("keep_translated", g_m->stats.translations, 0);
+            /* the pages are watched as before: new code is seen, by a store of the guest's too */
+            for (int b = 0; b < WARM_BLOCKS; b++) {
+                uint32_t w = add_imm(0, 0, 3);
+                hv_phys_write(g_m, warm_pa + 7 * PG16 + (uint64_t)b * 256, &w, 4);
+            }
+            warm_run("keep_written", el, want + 2 * WARM_BLOCKS);
+            check_eq("keep_translated_new", g_m->stats.translations >= WARM_BLOCKS && g_m->stats.translations <= 2 * WARM_BLOCKS + 8, 1);
+            /* everything goes and comes again as ever */
+            hv_flush_blocks(g_m);
+            warm_run("keep_flushed", el, want + 2 * WARM_BLOCKS);
+            /* saved from a machine that was itself put back, with what it made since */
+            check_eq("keep_save2", (uint64_t)(int64_t)hv_code_save(g_m, CODE_FILE, key), 0);
+            hv_machine_reset_after_load(g_m);
+            check_eq("keep_load2", (uint64_t)(int64_t)hv_code_load(g_m, CODE_FILE, key), 0);
+            g_m->stats.translations = 0;
+            warm_run("keep_loaded2", el, want + 2 * WARM_BLOCKS);
+            check_eq("keep_translated2", g_m->stats.translations, 0);
+            /* damaged anywhere, or cut: refused, and the machine runs without */
+            FILE *f = fopen(CODE_FILE, "r+b");
+            fseek(f, 0, SEEK_END);
+            long len = ftell(f), bad = 0;
+            for (long at = 5; at < len; at += at < 8192 ? 611 : len / 23) {
+                fseek(f, at, SEEK_SET);
+                int ch = fgetc(f);
+                fseek(f, at, SEEK_SET), fputc(ch ^ 0x10, f), fflush(f);
+                hv_machine_reset_after_load(g_m);
+                /* the gap between the records and the first bytes is nobody's */
+                if (hv_code_load(g_m, CODE_FILE, key) != 0) bad++;
+                if (at % 3 == 0) warm_run("keep_damaged", el, want + 2 * WARM_BLOCKS);
+                fseek(f, at, SEEK_SET), fputc(ch, f), fflush(f);
+            }
+            check_eq("keep_damage_seen", bad > 20, 1);
+            check_eq("keep_cut", (uint64_t)(ftruncate(fileno(f), len - 4096) == 0 && hv_code_load(g_m, CODE_FILE, key) == -1), 1);
+            fclose(f);
+            hv_machine_reset_after_load(g_m);
+            warm_run("keep_after", el, want + 2 * WARM_BLOCKS);
+            unlink(CODE_FILE);
+            hv_clock_clear_offset();
+        }
+    free(copy);
+}
+
 int main(void) {
     g_m = calloc(1, sizeof *g_m);
     g_cpu0 = calloc(1, sizeof *g_cpu0);
@@ -688,6 +1012,8 @@ int main(void) {
     test_smc_race_rollback();
     test_segment_flushes();
     test_share_dual_va();
+    test_warm();
+    test_code_keep();
     printf("test_ahead: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

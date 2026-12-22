@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 
 #include "machine.h"
 #include "mmu.h"
@@ -63,9 +65,19 @@ static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int 
     }
 }
 
+/* A CPU that gets to the end of its block after 20 ms. */
+static int late_done;
+static void *late_cpu(void *arg) {
+    usleep(20000);
+    __atomic_store_n(&late_done, 1, __ATOMIC_SEQ_CST);
+    hv_cpu_process_requests(arg);
+    return NULL;
+}
+
 int main(void) {
     static HvMachine m;
     static HvCpu cpu;
+    int live = 0;
     hv_machine_init(&m, 1 << 20);
     pt = aligned_alloc(65536, PT_SIZE);
     hv_machine_add_ram(&m, PT_PA, PT_SIZE, pt, 0);
@@ -408,7 +420,7 @@ int main(void) {
         p2->walk_page[(p2->walk_seq >> 1) & 7] = base + (3ull << 14);
         __atomic_store_n(&p2->walk_seq, p2->walk_seq | 1, __ATOMIC_SEQ_CST);
         checks++;
-        if (hv_tlbi_drop_remote_range(&cpu2, base, 64, 5) != 0) printf("  FAIL remote range ignored a page walk in progress\n"), failures++;
+        if (hv_tlbi_drop_remote_range(&cpu2, base, 64, 5, &live) != 0) printf("  FAIL remote range ignored a page walk in progress\n"), failures++;
         __atomic_store_n(&p2->walk_seq, p2->walk_seq + 1, __ATOMIC_SEQ_CST);
     }
 
@@ -432,7 +444,7 @@ int main(void) {
             uint64_t pg = cases[c].walked == ~0ull ? ~0ull : cases[c].walked & 0x00ffffffffffc000ull;
             p3->walk_page[(seq >> 1) & 7] = pg;
             __atomic_store_n(&p3->walk_seq, seq + 1, __ATOMIC_SEQ_CST);
-            int r = cases[c].range ? hv_tlbi_drop_remote_range(&cpu3, P, 2, 5) : hv_tlbi_drop_remote_va(&cpu3, P, 5);
+            int r = cases[c].range ? hv_tlbi_drop_remote_range(&cpu3, P, 2, 5, &live) : hv_tlbi_drop_remote_va(&cpu3, P, 5, &live);
             __atomic_store_n(&p3->walk_seq, seq + 2, __ATOMIC_SEQ_CST);
             checks++;
             if ((r == 1) != cases[c].want) {
@@ -441,6 +453,74 @@ int main(void) {
             }
         }
         hv_knob[HV_K_WALKLOG] = 1;
+    }
+
+    /* A page becomes code while another CPU may be in the middle of a store to it: that CPU looks again between blocks. */
+    {
+        static HvCpu cpu4;
+        hv_cpu_reset_index(&cpu4, &m, 1);
+        cpu4.sctlr_el1 = cpu.sctlr_el1 | 1, cpu4.mair_el1 = 0x00ff, cpu4.ttbr0_el1 = r0 | 0x1234ull << 48, cpu4.ttbr1_el1 = r1, cpu4.el = 1;
+        cpu4.tcr_el1 = 16 | 2u << 14 | 25u << 16 | 1u << 30 | 5ull << 32 | 1ull << 37; /* the first map's, as r0 is */
+        HvPerCpu *p4 = cpu4.pc_state;
+        HvRam *ram = hv_ram_lookup(&m, PT_PA);
+        const uint64_t pg = 63, va = 0x100020000ull;
+        const uint32_t slot = (va >> 14) & (HV_TLB_SIZE - 1);
+        map(r0, 14, 48, va, 3, (PT_PA + (pg << 14)) | PAGE | AF | AP(0), 0);
+        checks++;
+        if (pt_next > pg << 14) printf("  FAIL the test's page holds page tables\n"), failures++;
+        for (int c = 0; c < 6; c++) { /* 0: a store lands late, 1: none does, 2: the page was not in the TLB, 3: too many pages at once, 4: as many as fit, 5: too many, but the CPU sleeps */
+            __atomic_store_n(&p4->active, c != 5, __ATOMIC_SEQ_CST);
+            ram->code_pages[pg] = 0;
+            hv_tlb_flush(&cpu4);
+            uint64_t pa = 0;
+            if (c != 2 && hv_mmu_access(&cpu4, va, HV_ACC_WRITE, 1, &pa)) printf("  FAIL late store: no translation\n"), failures++;
+            if (c != 2 && pa != PT_PA + (pg << 14)) printf("  FAIL late store: pa %llx\n", (unsigned long long)pa), failures++;
+            HvTlbEntry *e = hv_tlb_ent(&cpu4, slot, hv_tlb_table(&cpu4, 1));
+            checks++;
+            if ((e->write_tag != HV_TLB_INVALID) != (c != 2)) printf("  FAIL late store %d: write tag before\n", c), failures++;
+            uint32_t gen = ram->page_gen[pg];
+            m.flush_pending = 0;
+            for (int k = 0; k < (c == 3 || c == 5 ? HV_CODE_CHECKS + 1 : c == 4 ? HV_CODE_CHECKS : 1); k++) {
+                ram->code_pages[pg] = 0;
+                e->write_tag = c == 2 ? HV_TLB_INVALID : va - HV_TLB_ADJ;
+                if (c != 2) ram->whint[1 * ram->npages + pg] = hv_tlb_code(slot, hv_tlb_table(&cpu4, 1)) + 1; /* as write_hint does */
+                hv_code_protect(&m, &cpu, ram, pg);
+            }
+            checks++;
+            if (e->write_tag != HV_TLB_INVALID || !ram->code_pages[pg]) printf("  FAIL late store %d: the page can still be written\n", c), failures++;
+            checks++;
+            if ((p4->ncode_check != 0) != (c != 2 && c != 5)) printf("  FAIL late store %d: %u pages to look at\n", c, p4->ncode_check), failures++;
+            if (c == 0) pt[(pg << 14) + 0x1238] ^= 1;
+            hv_code_checks(&cpu4);
+            checks++;
+            if ((ram->page_gen[pg] != gen) != (c == 0) || p4->ncode_check) printf("  FAIL late store %d: generation %u -> %u\n", c, gen, ram->page_gen[pg]), failures++;
+            checks++;
+            if ((m.flush_pending != 0) != (c == 3)) printf("  FAIL late store %d: flush_pending %d\n", c, m.flush_pending), failures++;
+            m.flush_pending = 0;
+        }
+        __atomic_store_n(&p4->active, 0, __ATOMIC_SEQ_CST);
+        ram->code_pages[pg] = 0;
+        /* HV_TLBI_WAIT: a TLBI of a page the other CPU has in its TLB for data waits until it is between blocks; of another page it does not. */
+        for (int c = 0; c < 4; c++) { /* bit 0: the page is in its TLB, bit 1: the knob */
+            hv_knob[HV_K_TLBIWAIT] = c >> 1;
+            hv_tlb_flush(&cpu4);
+            uint64_t pa = 0;
+            if (c & 1) hv_mmu_access(&cpu4, va, HV_ACC_READ, 1, &pa);
+            __atomic_store_n(&p4->tlb_live, 1, __ATOMIC_SEQ_CST);
+            late_done = 0;
+            pthread_t th;
+            pthread_create(&th, NULL, late_cpu, &cpu4);
+            cpu.x[1] = 0x1234ull << 48 | va >> 12;
+            hv_sysreg_sys(&cpu, 0xd5088321u, 0); /* tlbi vae1is, x1 */
+            int waited = __atomic_load_n(&late_done, __ATOMIC_SEQ_CST);
+            pthread_join(th, NULL);
+            checks++;
+            if (waited != (c == 3)) printf("  FAIL TLBI wait, page %s, HV_TLBI_WAIT=%d: %s\n", c & 1 ? "in use" : "not in use", c >> 1, waited ? "waited" : "did not wait"), failures++;
+            checks++;
+            if (hv_tlb_ent(&cpu4, slot, hv_tlb_table(&cpu4, 1))->read_tag != HV_TLB_INVALID) printf("  FAIL TLBI wait %d: the entry is still there\n", c), failures++;
+            __atomic_store_n(&p4->tlb_live, 0, __ATOMIC_SEQ_CST);
+        }
+        hv_knob[HV_K_TLBIWAIT] = 0;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

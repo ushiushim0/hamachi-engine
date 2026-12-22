@@ -421,6 +421,13 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
     return 0;
 }
 
+/* After an atomic: the page may have become code since rmw_target looked. */
+static void rmw_done(HvCpu *cpu, uint64_t pa) {
+    HvRam *ram = hv_ram_lookup(cpu->m, pa);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (ram && __atomic_load_n(&ram->code_pages[(pa - ram->pa) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED)) hv_invalidate_code(cpu->m, pa);
+}
+
 static int cas_host(void *p, int size, uint64_t *expected, uint64_t desired) {
     switch (size) {
     case 0: { uint8_t e = (uint8_t)*expected; int ok = __atomic_compare_exchange_n((uint8_t *)p, &e, (uint8_t)desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *expected = e; return ok; }
@@ -472,6 +479,7 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
         if (host) {
             old = s & mask;
             cas_host(host, size, &old, desired);
+            rmw_done(cpu, pa);
         } else {
             old = 0;
             if (hv_phys_read(cpu->m, pa, &old, bytes)) goto external;
@@ -484,6 +492,7 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
         old = load_host(host, size);
         while (!cas_host(host, size, &old, atomic_result(op->atomic_op, size, old, s))) {
         }
+        rmw_done(cpu, pa);
     } else {
         old = 0;
         if (hv_phys_read(cpu->m, pa, &old, bytes)) goto external;
@@ -527,6 +536,7 @@ static int do_casp(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t 
             if (hv_phys_write(cpu->m, pa, &n0, esize) || hv_phys_write(cpu->m, pa + esize, &n1, esize)) goto external;
         }
     }
+    if (host) rmw_done(cpu, pa);
     set_gpr(cpu, op->rs, o0);
     set_gpr(cpu, op->rs + 1, o1);
     return 0;
@@ -572,6 +582,7 @@ static int do_exclusive(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint
                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         }
     }
+    if (host && ok) rmw_done(cpu, pa);
     cpu->excl_addr = ~0ull;
     set_gpr(cpu, op->rs, ok ? 0 : 1);
     return 0;

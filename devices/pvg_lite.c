@@ -264,9 +264,13 @@ void hv_pvg_lite_resize(HvPvgLite *p, uint32_t width, uint32_t height, uint32_t 
 static void display_ack(HvPvgLite *p, uint32_t seq) {
     uint8_t *d = p->display_pa ? hv_phys_ptr(p->m, p->display_pa, 0x4000) : NULL;
     if (!d) return;
+    os_unfair_lock_lock(&p->display_lock); /* against hv_pvg_lite_resize on the app's thread */
     *(uint32_t *)(d + 0xfbc) = seq;
-    d[0xfa9] = 0;
-    *(uint32_t *)(d + 0xfc0) = 2;
+    if (!seq || (int32_t)(seq - p->display_seq) >= 0) { /* not of the mode before the one a resize has just announced */
+        d[0xfa9] = 0;
+        *(uint32_t *)(d + 0xfc0) = 2;
+    }
+    os_unfair_lock_unlock(&p->display_lock);
 }
 
 static int task_read(HvPvgLite *p, uint32_t task, uint64_t off, void *to, uint32_t n);

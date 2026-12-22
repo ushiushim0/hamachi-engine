@@ -3,6 +3,8 @@
 #include "../android/host/balloon_auto.h"
 #endif
 #include "vm.h"
+#include "codekeep.h"
+#include "warm.h"
 #include "pvg_lite.h"
 
 #include <TargetConditionals.h>
@@ -14,6 +16,7 @@
 #include <pthread/qos.h>
 #include <signal.h>
 #include <dlfcn.h>
+#include <sys/resource.h>
 #include <sys/ucontext.h>
 #include <errno.h>
 #include <stdio.h>
@@ -273,6 +276,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         return fail(err, errlen, "Cannot open the auxiliary storage.");
     size_t jit = c->jit_bytes ? c->jit_bytes : (size_t)768 << 20;
     if (!c->jit_bytes && getenv("HV_JIT_MB")) jit = (size_t)atoi(getenv("HV_JIT_MB")) << 20; /* the app's env extra: an A/B of the region's size */
+    hv_fix_wanted = !(getenv("HV_CODE_KEEP") && !atoi(getenv("HV_CODE_KEEP"))); /* so a suspended Mac's translations can be kept */
     int r = c->jit_rx ? hv_machine_init_jit(&m, c->jit_rx, c->jit_rw, jit) : hv_machine_init(&m, jit);
     if (r != 0) return fail(err, errlen, "Cannot set up the JIT region.");
     m.log = c->log;
@@ -376,19 +380,48 @@ int hv_vm_run_cpu0(void) {
     return hv_run(&cpus[0]);
 }
 
+static double secs(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+
+static char list_path[1100];
+static int list_kept; /* measuring from a kept state (HV_STATE_FROM): only written when suspended */
+
+/* A phone that needs its memory ends the app without a word, so the list is written while the Mac runs, too: after 1, 3
+   and 6 minutes and every 15, if 5 % of it is new. */
+static void *list_thread(void *unused) {
+    (void)unused;
+    pthread_setname_np(pthread_self(), "hengevm.list");
+    setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+    uint64_t had = 0;
+    for (int k = 0;; k++) {
+        static const int after[] = {60, 120, 180};
+        sleep(k < 3 ? (unsigned)after[k] : 900);
+        uint64_t now = m.stats.translations;
+        if (now - had > (had + 200000) / 20 && hv_warm_save(board.m, list_path) == 0) had = now;
+    }
+    return NULL;
+}
+
+void hv_vm_code_list(const char *path) {
+    if (hv_knob[HV_K_WARM] <= 0) return;
+    snprintf(list_path, sizeof list_path, "%s", path);
+    list_kept = getenv("HV_STATE_FROM") != NULL;
+    double t = secs();
+    if (hv_warm_load(board.m, path) == 0)
+        fprintf(stderr, "hengevm: list of what ran before: %u blocks in %u pages, %.0f ms\n", board.m->warm->nstarts, board.m->warm->npages, (secs() - t) * 1e3);
+}
+
 static void *cpu0_thread(void *unused) {
     (void)unused;
     hv_vm_cpu_qos();
     int r = hv_vm_run_cpu0();
     hv_vm_flush_disks();
+    if (list_path[0] && !list_kept) hv_warm_save(board.m, list_path);
     if (exit_cb) exit_cb(r);
     return NULL;
-}
-
-static double secs(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
 }
 
 int hv_vm_suspend(const char *path) {
@@ -398,6 +431,11 @@ int hv_vm_suspend(const char *path) {
     if (disk.ov && access(path, F_OK) == 0 && access(ov, F_OK) != 0) return -1;
     double t = secs();
     int r = hv_state_save_stop(&board, path);
+    if (r == 0) { /* the machine stands still for good */
+        double tc = secs();
+        int w = list_path[0] ? hv_warm_save(board.m, list_path) : -1;
+        fprintf(stderr, "hengevm: state: list of what ran %s, %.2f s\n", w == 0 ? "kept" : "not kept", secs() - tc);
+    }
     fprintf(stderr, "hengevm: state: save %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
     return r;
 }
@@ -406,7 +444,9 @@ int hv_vm_resume(const char *path) {
     hv_state_sweep(path);
     if (access(path, F_OK) != 0) return HV_RESUME_NONE;
     double t = secs();
+    board.ram_blank = 1; /* the CPUs start after this */
     int r = hv_state_load(&board, path);
+    board.ram_blank = 0;
     fprintf(stderr, "hengevm: state: load %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);
     if (r == 0) {
         if (!disk.ov || !getenv("HV_STATE_FROM")) hv_state_discard(path); /* the throw-away disk's blocks */
@@ -433,6 +473,7 @@ void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     if (cpu0) pthread_create(&t, &attr, cpu0_thread, NULL);
     for (int i = 1; i < ncpus; i++) pthread_create(&t, &attr, secondary_thread, &cpus[i]);
     pthread_create(&t, NULL, kicker_thread, NULL);
+    if (list_path[0] && !list_kept && hv_knob[HV_K_WARM] > 0) pthread_create(&t, NULL, list_thread, NULL);
 }
 
 void hv_vm_stop(void) {

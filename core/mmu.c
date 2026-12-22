@@ -380,14 +380,14 @@ static int maps_writable(const HvTlbEntry *e, const uint8_t *host_page) {
 }
 
 /* RAM page pg just became code: drop write permission from cpu's entries for it. */
-void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
+int hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     uint64_t *hint = &ram->whint[(size_t)cpu->index * ram->npages + pg];
     uint64_t h = __atomic_exchange_n(hint, 0, __ATOMIC_SEQ_CST);
     const uint8_t *host_page = ram->host + (pg << HV_TLB_PAGE_BITS);
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.protect_kind[h & HV_WHINT_MANY ? 2 : h ? 1 : 0]++;
     if (h & HV_WHINT_MANY) {
         hv_tlb_protect_code(cpu, host_page);
-        return;
+        return 1;
     }
     for (int k = 0; k < 3; k++) {
         uint64_t c = h >> (16 * k) & 0xffff;
@@ -395,6 +395,7 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
         HvTlbEntry *e = &cpu->tlb[0] + (c - 1);
         if (maps_writable(e, host_page)) e->write_tag = HV_TLB_INVALID;
     }
+    return h != 0;
 }
 
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page) {
@@ -762,7 +763,7 @@ static int walks_elsewhere(HvCpu *target, uint32_t s1, uint32_t s2, uint64_t va,
     return 1;
 }
 
-int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
+int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *live) {
     HvPerCpu *p = target->pc_state;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     /* mid-walk: it may be about to fill from the old table, unless the walk is of another page (and not a switch's) */
@@ -776,6 +777,9 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
         HvTlbEntry *e = hv_tlb_ent(target, idx, t);
         uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
         if (x != HV_TLB_INVALID && ((hv_exec_key(x, e->addend) ^ va) & 0x00ffffffffffc000ull) == 0) fetched = 1;
+        uint64_t rd = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wr = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED);
+        if (rd == HV_TLB_INVALID) rd = wr;
+        if (rd != HV_TLB_INVALID && (((rd + HV_TLB_ADJ) ^ va) & 0x00ffffffffffc000ull) == 0) *live = 1;
         __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
         __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
@@ -801,7 +805,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
    walk_seq/ijc_seq window. Same answers: 1 done, 0 raced (try again), -1 only the target can do it. */
 static void stash_drop_range(HvPerCpu *p, uint64_t va, uint64_t npages, int asid);
 
-int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid) {
+int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid, int *live) {
     HvPerCpu *p = target->pc_state;
     uint32_t s1 = __atomic_load_n(&p->walk_seq, __ATOMIC_SEQ_CST);
     if ((s1 & 1) && !walks_elsewhere(target, s1, s1, va, npages)) { if (target->m->stats_interval) target->m->stats.race_kind[0]++; return 0; }
@@ -819,6 +823,9 @@ int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int a
                 uint64_t off = ((hv_exec_key(x, e->addend) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull;
                 if (off < (npages << HV_TLB_PAGE_BITS)) fetched = 1;
             }
+            uint64_t rd = __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), wr = __atomic_load_n(&e->write_tag, __ATOMIC_RELAXED);
+            if (rd == HV_TLB_INVALID) rd = wr;
+            if (rd != HV_TLB_INVALID && ((((rd + HV_TLB_ADJ) & 0x00ffffffffffc000ull) - (va & 0x00ffffffffffc000ull)) & 0x00ffffffffffffffull) < (npages << HV_TLB_PAGE_BITS)) *live = 1;
             __atomic_store_n(&e->read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
             __atomic_store_n(&e->write_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
             __atomic_store_n(&e->exec_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);

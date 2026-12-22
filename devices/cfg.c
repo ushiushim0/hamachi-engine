@@ -1,8 +1,11 @@
 #include "cfg.h"
 
+#include "../core/codekeep.h"
+
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define CFG_SIZE 0x10000
 /* iBootStage2 writes up to 0x500000 (seen as a data abort at 0x4ffff8 with the
@@ -84,8 +87,12 @@ static void put_str(char *dst, const char *src) {
 
 uint8_t *hv_cfg_create(HvMachine *m, uint64_t pa, const HvCfgParams *p) {
     rng_state = p->seed;
-    uint8_t *mem = aligned_alloc(16384, CFG_WINDOW);
-    memset(mem, 0, CFG_WINDOW);
+    uint8_t *mem = m->fix ? hv_fix_map(HV_FIX_CFG, CFG_WINDOW, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1) : MAP_FAILED;
+    if (mem == MAP_FAILED) {
+        m->fix = 0;
+        mem = aligned_alloc(16384, CFG_WINDOW);
+        memset(mem, 0, CFG_WINDOW);
+    }
     VMAppleCfg *c = (VMAppleCfg *)mem;
     c->version = 2;
     c->nr_cpus = p->nr_cpus ? p->nr_cpus : 1;

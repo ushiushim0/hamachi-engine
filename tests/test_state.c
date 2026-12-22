@@ -25,6 +25,7 @@
 #include <linux/falloc.h>
 #endif
 
+#include "../core/codekeep.h"
 #include "dispatch.h"
 #include "machine.h"
 #include "pvg_lite.h"
@@ -576,6 +577,36 @@ static int file_has_hole(int fd, off_t off) {
 
 /* ---- Test 1 & 2: Baseline, live save/load (same process + fork) ---- */
 
+/* As the app's process has it: whatever translated code can hold the address of lies where the next process has it too,
+   or the translations kept with a state are of no use (codekeep.h). */
+static void test_fixed_places(const char *root_path, const char *aux_path, const char *dir) {
+#ifdef __linux__
+    printf("[0/5] Everything at its fixed address\n");
+    char ram_path[512];
+    snprintf(ram_path, sizeof ram_path, "%s/hv-state-ram-fix", dir);
+    for (int file = 0; file < 2; file++) {
+        pid_t pid = fork(); /* a process of its own, as the places are taken after this */
+        if (pid == 0) {
+            TestVm *v = calloc(1, sizeof *v);
+            hv_fix_wanted = 1;
+            if (!v || vm_create(v, root_path, aux_path, file ? ram_path : NULL, 2, RAM_SIZE, 1280, 720) != 0) _exit(2);
+            if (!v->m.fix || v->m.nram < 3) _exit(3);
+            for (int i = 0; i < v->m.nram; i++) {
+                uint64_t at = (uint64_t)(uintptr_t)v->m.ram[i].host;
+                if (at < HV_FIX_JIT || at >= HV_FIX_RAM + RAM_SIZE) _exit(4 + i);
+            }
+            for (int i = 0; i < v->m.ntab; i++) if (!v->m.tab[i].mapped) _exit(20 + i);
+            _exit(0);
+        }
+        int status = -1;
+        check_true("fixed waitpid", pid > 0 && waitpid(pid, &status, 0) == pid);
+        check_u64("fixed places", (uint64_t)(WIFEXITED(status) ? WEXITSTATUS(status) : 255), 0);
+    }
+#else
+    (void)root_path, (void)aux_path, (void)dir;
+#endif
+}
+
 static void test_live_save_load(const char *root_path, const char *aux_path, const char *dir) {
     printf("[1/5] Baseline + live 2-vCPU save/load (same process)\n");
     char ram_a[512], ram_b[512], state_path[512], state_fork[512];
@@ -647,7 +678,8 @@ static void test_live_save_load(const char *root_path, const char *aux_path, con
         TestVm *vc = calloc(1, sizeof *vc);
         if (!vc) _exit(2);
         if (vm_create(vc, root_path, aux_path, ram_c, 2, RAM_SIZE, 1280, 720) != 0) _exit(3);
-        if (hv_state_load(&vc->board, state_fork) != 0) _exit(4);
+        vc->board.ram_blank = 1; /* as the app does it: read once */
+        if (hv_state_load(&vc->board, state_fork) != 0 || vc->board.ram_blank) _exit(4);
         run_to_completion(vc);
         const GuestData *dc = (const GuestData *)(vc->board.ram + DATA_OFF);
         int bad = (dc->done[0] != 1 || dc->done[1] != 1 ||
@@ -838,6 +870,18 @@ static void test_rejections(const char *root_path, const char *aux_path, const c
     vm_destroy(dst);
     free(dst);
 
+    /* The same into a machine that never ran, read once: refused, the state still there, nothing of it in memory. */
+    TestVm *blank = calloc(1, sizeof *blank);
+    check_true("blank create", vm_create(blank, root_path, aux_path, NULL, 2, RAM_SIZE, 1280, 720) == 0);
+    blank->board.ram_blank = 1;
+    check_true("refuse bad ram, blank", hv_state_load(&blank->board, bad) != 0);
+    check_true("bad state not used up", access(bad, F_OK) == 0);
+    size_t nonzero = 0;
+    for (size_t i = 0; i < RAM_SIZE; i++) nonzero += blank->board.ram[i] != 0;
+    check_u64("blank again", nonzero, 0);
+    vm_destroy(blank);
+    free(blank);
+
     /* Wrong ncpus / screen size */
     TestVm *wrong = calloc(1, sizeof *wrong);
     check_true("wrong ncpus create", vm_create(wrong, root_path, aux_path, NULL, 1, RAM_SIZE, 1280, 720) == 0);
@@ -944,6 +988,8 @@ int main(void) {
         printf("cannot create test disks in %s\n", dir);
         return 1;
     }
+
+    test_fixed_places(root_path, aux_path, dir);
 
     test_live_save_load(root_path, aux_path, dir);
     test_clock_offset(root_path, aux_path, dir);

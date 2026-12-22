@@ -22,13 +22,15 @@ typedef struct HvVclock {
     uint64_t g0;
     uint64_t rate;
 } HvVclock;
-extern HvVclock hv_vclock;
+extern HvVclock *hv_vclock_at; /* with translations that are kept: at a fixed address (codekeep.h) */
+#define hv_vclock (*hv_vclock_at)
 void hv_vclock_init(void);
 void hv_vclock_tick(struct HvMachine *m);
 uint64_t hv_vclock_to_host(uint64_t guest_target, uint64_t guest_now);
 
 /* The guest's counter (CNTPCT): host mach_absolute_time, which runs at 24 MHz. */
-extern uint64_t hv_counter_offset;
+extern uint64_t *hv_counter_offset_at; /* likewise */
+#define hv_counter_offset (*hv_counter_offset_at)
 extern int hv_counter_has_offset;
 uint64_t hv_counter(void);
 int hv_clock_save(HvStateBuf *b);
@@ -36,6 +38,7 @@ int hv_clock_load(HvStateReader *r, int dry_run);
 extern uint64_t hv_clock_away_ns; /* after hv_clock_load: how long the machine stood still, by the host's wall clock */
 void hv_clock_set(uint64_t guest_counter, uint64_t rate);
 void hv_clock_clear_offset(void);
+void hv_clock_home(void); /* the machine whose page they are on goes: the offset and the clock move back */
 
 /* One TLBI on one CPU's own TLB and branch cache. */
 void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt);

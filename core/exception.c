@@ -172,13 +172,17 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
         HvCpu *t = cpu_by_mpidr(cpu->m, cpu->x[1]);
         if (!t) return (uint64_t)-2;                         /* INVALID_PARAMETERS */
         if (!t->off) return (uint64_t)-4;                    /* ALREADY_ON */
-        while (!__atomic_load_n(&t->parked_off, __ATOMIC_SEQ_CST)) sched_yield(); /* still on its way out of CPU_OFF */
         uint64_t mpidr = t->mpidr, entry = cpu->x[2], context = cpu->x[3];
         if ((uint32_t)fn == 0x84000003) entry = (uint32_t)entry, context = (uint32_t)context;
         /* As at reset: EL1h, MMU and caches off, everything masked. Its thread
            waits on wake_mu, so it cannot see the CPU half reset. */
-        pthread_mutex_lock(&t->pc_state->wake_mu);
         HvPerCpu *pcs = t->pc_state;
+        for (;;) {
+            pthread_mutex_lock(&pcs->wake_mu);
+            if (__atomic_load_n(&t->parked_off, __ATOMIC_SEQ_CST)) break;
+            pthread_mutex_unlock(&pcs->wake_mu); /* still on its way out of CPU_OFF, or looking after its last stores */
+            sched_yield();
+        }
         hv_cpu_reset_index(t, cpu->m, t->index);
         t->mpidr = mpidr;
         t->pc = entry;

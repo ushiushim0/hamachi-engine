@@ -31,7 +31,7 @@ LDFLAGS = -Wl,-z,noexecstack -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1
 LIBS = -lm
 
 CORE = $(B)/core/classify.o $(B)/core/operands.o $(B)/core/translate.o $(B)/core/dispatch.o $(B)/core/mmu.o \
-       $(B)/core/memop.o $(B)/core/exception.o $(B)/core/sysreg.o $(B)/core/machine.o $(B)/core/emulate.o
+       $(B)/core/memop.o $(B)/core/exception.o $(B)/core/sysreg.o $(B)/core/machine.o $(B)/core/emulate.o $(B)/core/warm.o $(B)/core/codekeep.o
 COMPAT_OBJ = $(B)/android/compat/compat.o $(B)/android/compat/dispatch.o
 MBED_MIN = $(B)/mbedtls/aes.o $(B)/mbedtls/aesce.o $(B)/mbedtls/sha256.o $(B)/mbedtls/platform_util.o
 COMPAT = $(COMPAT_OBJ) $(MBED_MIN)

@@ -25,6 +25,8 @@ typedef struct HvJitRegion {
 } HvJitRegion;
 
 int hv_jit_region_open(HvJitRegion *region, size_t bytes);
+/* The same with the executable addresses starting at `at`, or -1 (codekeep.h). */
+int hv_jit_region_open_at(HvJitRegion *region, size_t bytes, uint64_t at);
 /* Use memory the host already has: rx executable, rw a writable alias of it (or rx itself on macOS MAP_JIT). */
 int hv_jit_region_attach(HvJitRegion *region, void *rx, void *rw, size_t bytes);
 void hv_jit_region_close(HvJitRegion *region);

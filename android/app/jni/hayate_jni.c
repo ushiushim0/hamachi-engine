@@ -148,6 +148,13 @@ static char start_args[512];
 
 static void run_machine(void) {
     clock_gettime(CLOCK_MONOTONIC, &started_at);
+    char list[1200];
+    snprintf(list, sizeof list, "%s", state_path);
+    char *name = strrchr(list, '/');
+    if (name) {
+        snprintf(name, sizeof list - (size_t)(name - list), "/translations");
+        hv_vm_code_list(list);
+    }
     state = RUNNING;
     hv_vm_start(1, on_machine_exit);
 }

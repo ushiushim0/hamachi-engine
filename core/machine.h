@@ -14,7 +14,7 @@ typedef struct HvRam {
     uint64_t pa, size;
     uint8_t *host;
     int readonly;
-    uint8_t *code_pages; /* one byte per 16 KB page: a translated block came from here (2^pages_log2 of them) */
+    uint8_t *code_pages; /* one byte per 16 KB page (2^pages_log2 of them): a translated block came from here. 0 or HV_CODE_PAGE; HV_CODE_PAGE_SOON while hv_code_protect is at it */
     uint32_t pages_log2;
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
     /* Per page: which 256-byte pieces its blocks were read from since its code last changed (HV_CODE_MASK). A write
@@ -69,7 +69,7 @@ typedef struct HvBlock {
     uint8_t maker;       /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
     uint8_t shared;      /* HV_SHARE: va is the page's canonical VA; the code adds cpu->vdelta to the VAs it makes */
     uint8_t keep;        /* in the keep area: only its own segments' turn drops it (hv_flush_keep_segment) */
-    uint8_t ahead;       /* HV_AHEAD: translated ahead on a miss, cleared on first use when stats are on */
+    uint8_t ahead;       /* translated ahead (HV_AHEAD: 1, HV_WARM: 2), cleared when it is known to run (not all who get to it say so) */
     uint32_t seq;        /* m->code_seq when it was published (its code written and the caches cleaned before) */
 } HvBlock;
 _Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live");
@@ -81,7 +81,10 @@ _Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live")
 
 #define HV_MAX_RAM 8
 #define HV_MAX_MMIO 48
-#define HV_BLOCK_HASH (1 << 21) /* one bucket per block: chains are walked on every front-cache miss */
+/* As many buckets as the blocks a large region holds. On the Fold7 (2026-12-22, one boot with a login) they grew to 8.4 million before the
+   first large flush, four minutes in; each step along a chain is a block out of the caches, and with 2^21 buckets a lookup took 3 to 5.2 of
+   them on average, at 200 to 500 K lookups a second: about 3.5 % of all samples. 8 bytes a bucket: 64 MB, cleared at every flush. */
+#define HV_BLOCK_HASH (1 << 23)
 #define HV_JC_BITS 16
 #define HV_MAX_BLOCKS (3 << 20) /* a macOS boot runs well over a million distinct blocks; a full flush retranslates them all */
 #define HV_PROF_RING (1 << 16)
@@ -116,6 +119,10 @@ typedef struct HvStats {
     uint64_t light_walks;
     uint64_t fast_resumes;
     uint64_t fr_fail[5];    /* SVCs and ERETs that went to their block without the dispatcher */
+    uint64_t flush_all;     /* times every translation was dropped, whatever for */
+    uint64_t streams, streamed; /* HV_WARM: misses that were in the list; blocks made with them */
+    uint64_t code_late;     /* a store that was under way when its page became code landed after it (hv_code_checks) */
+    uint64_t drop_live;     /* remote drops of a page the other CPU had in its TLB for data while running (HV_TLBI_WAIT) */
     uint64_t protect_kind[3]; /* a page becoming code, per CPU: not mapped writable, one entry, scan */
     uint64_t light_region[2]; /* user light fills: in the shared region (0x18..0x28 << 28), elsewhere */
     uint64_t chained_early;   /* exits chained as their block was placed */
@@ -162,6 +169,9 @@ typedef struct HvStats {
 } HvStats;
 
 #define HV_MAX_CPUS 8
+#define HV_CODE_PAGE_SOON 1 /* some CPU may still write the page unnoticed: nothing may be made from it yet */
+#define HV_CODE_PAGE 2
+#define HV_CODE_CHECKS 1024 /* HvPerCpu.code_check: past it every translation goes, so it has to be out of reach */
 #define HV_WHINT_MANY (1ull << 63) /* whint: more than three; else up to three TLB codes + 1, 16 bits each */
 
 /* What each CPU has to itself and keeps across hv_cpu_reset (tests copy HvCpu
@@ -228,6 +238,11 @@ typedef struct HvPerCpu {
     uint32_t nijc_page;
     uint64_t ijc_page[16];       /* code changed: cached targets to forget (hv_ijc_drop_code_page), queued as req */
     uint64_t req_seq, ack_seq;
+    /* Pages that became code while this CPU could write them: a store of its may have passed its TLB check before the
+       page's write tag went, and land unnoticed after the page was translated. It looks again once it is between blocks
+       (hv_code_checks). Under req_mu; ncode_check past the array: too many, drop every translation. */
+    uint32_t ncode_check;
+    struct { HvRam *ram; uint64_t pg, sum; } code_check[HV_CODE_CHECKS];
     /* active: inside the dispatcher loop (0 while parked: WFI, powered off, at a
        flush barrier). tlb_live: active and not itself waiting for acks, i.e. it
        may be using TLB entries right now. */
@@ -244,6 +259,8 @@ typedef struct HvPerCpu {
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
 #define HV_REQ_IJC_RESET 2u /* drop the branch cache (code changed) */
 
+typedef struct HvTab { void *p; size_t bytes; uint8_t keep, mapped; } HvTab;
+
 typedef struct HvMachine {
     HvRam ram[HV_MAX_RAM];
     int nram;
@@ -255,6 +272,13 @@ typedef struct HvMachine {
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
+    /* The tables below, and where they are (codekeep.h). fix: code, tables and guest RAM are at their fixed addresses. */
+#define HV_MAX_TABS 64
+    HvTab tab[HV_MAX_TABS];
+    int ntab, fix;
+    uint64_t fix_used;
+    struct HvWarm *warm; /* what ran in the Mac's earlier lives (warm.c), or NULL */
+    int list_reader;     /* hv_warm_save is reading the blocks: a flush waits */
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
     int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
 
@@ -338,6 +362,8 @@ typedef struct HvMachine {
     pthread_mutex_t dev_mu;
     /* Translating and inserting blocks, the JIT region and the slots. */
     pthread_mutex_t tr_mu;
+    /* Pages becoming code, one at a time (hv_code_protect). */
+    pthread_mutex_t prot_mu;
     /* Stopping every CPU to flush all translations. */
     pthread_mutex_t stw_mu;
     pthread_cond_t stw_cv;
@@ -401,8 +427,8 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
 }
 
 static inline void hv_note_ahead_used(HvMachine *m, HvBlock *b) {
-    if (m->stats_interval && __atomic_load_n(&b->ahead, __ATOMIC_RELAXED)) {
-        if (__atomic_exchange_n(&b->ahead, 0, __ATOMIC_RELAXED))
+    if (__atomic_load_n(&b->ahead, __ATOMIC_RELAXED)) { /* always kept: hv_warm_save wants to know what ran */
+        if (__atomic_exchange_n(&b->ahead, 0, __ATOMIC_RELAXED) && m->stats_interval)
             __atomic_fetch_add(&m->stats.ahead_used, 1, __ATOMIC_RELAXED);
     }
 }
@@ -427,6 +453,7 @@ int hv_machine_init(HvMachine *m, size_t jit_bytes);
 /* The same with JIT memory the host provides (iOS: the region a debugger granted and its writable alias). */
 int hv_machine_init_jit(HvMachine *m, void *rx, void *rw, size_t jit_bytes);
 void hv_machine_free(HvMachine *m);
+void hv_machine_new_id(HvMachine *m); /* what threads remember of this machine's code areas is void */
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly);
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
                         uint64_t (*read)(void *, uint64_t, unsigned),
@@ -440,7 +467,7 @@ int hv_ic_ivau_drops(void);
 /* Settings that say how to translate or wait, to compare ways of doing it in one running guest
    ("knob NAME VALUE" in HV_INPUT_FILE; a new way starts from an empty code cache). Each starts
    from the environment variable named in hv_knob_names. */
-enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_FAR_ADRP, HV_K_IJC_HOT2, HV_K_VCLOCK, HV_K_COLD_SMALL, HV_K_XREFILL, HV_K_AHEAD, HV_K_MEMFAST, HV_K_COUNT };
+enum { HV_K_NO_RAS, HV_K_SUPERBLOCKS, HV_K_GROUPS, HV_K_WFI_SPIN, HV_K_FLUSH, HV_K_TEST1, HV_K_TEST2, HV_K_TEST3, HV_K_TLBT, HV_K_JITCAP, HV_K_RECHECK, HV_K_SYNCWAIT, HV_K_SWITCHFLUSH, HV_K_RANGEDROP, HV_K_MOVIMM, HV_K_PREDSTAT, HV_K_WALKLOG, HV_K_HOIST, HV_K_IJCPAGES, HV_K_DNSPROXY, HV_K_PERFMAP, HV_K_SHARE, HV_K_KEEP, HV_K_SEGS, HV_K_CODEMASK, HV_K_KSEGS, HV_K_FAR_ADRP, HV_K_IJC_HOT2, HV_K_VCLOCK, HV_K_COLD_SMALL, HV_K_XREFILL, HV_K_AHEAD, HV_K_MEMFAST, HV_K_ITOUCH, HV_K_TLBIWAIT, HV_K_FALLTHRU, HV_K_WARM, HV_K_WARMTRACE, HV_K_COUNT };
 extern int hv_knob[HV_K_COUNT];
 int hv_cold_small_alloc(HvMachine *m);
 
@@ -502,6 +529,11 @@ uint64_t hv_cpu_post_ijc_page(HvCpu *target, uint64_t v);
 void hv_ijc_drop_code_page(HvCpu *cpu, uint64_t v);
 /* Wait until target has done everything up to seq (or is parked, and will before it runs). */
 void hv_cpu_sync(HvCpu *self, HvCpu *target, uint64_t seq);
+/* RAM page pg becomes code: every CPU's writes to it are noticed from now on, those under way too (hv_code_checks). Read
+   its page_gen before this, never after: one that goes up meanwhile says that the page is no code page any more. */
+void hv_code_protect(HvMachine *m, HvCpu *self, HvRam *ram, uint64_t pg);
+uint64_t hv_page_sum(const uint8_t *page); /* of 16 KB */
+void hv_code_checks(HvCpu *cpu); /* by cpu itself, between blocks, holding no lock */
 /* The owner: do what other CPUs asked. */
 void hv_cpu_process_requests(HvCpu *cpu);
 void hv_cpu_ack_wake(HvCpu *cpu);

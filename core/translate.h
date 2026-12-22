@@ -64,6 +64,7 @@ typedef struct HvAheadSite {
     uint32_t *stub_rx;  /* rx addr of stub */
     uint32_t *cond_rx;  /* rx addr of conditional branch, or NULL */
     uint8_t same_page;  /* 1 if same-page (slot_xa == 0) and flags == b->flags */
+    const HvBlock *from; /* the block it leaves: the target is in its page and state */
 } HvAheadSite;
 
 typedef struct HvAheadBatch {
@@ -94,5 +95,20 @@ uint32_t hv_translate_last_hot_words(void);
 uint32_t hv_translate_last_cold_words(void);
 
 int hv_branch_retarget(uint32_t *w, int64_t off);
+/* The word that takes a chained exit off words on (|off| < 2^25). HV_FALLTHRU: to the very next word, or past the pad
+   that fills up a hot part, nothing to do: a NOP (which, like a B, may be swapped while other CPUs run it). The pad is a
+   hint of its own, not a NOP: a NOP there can be another exit's, which becomes a B again when it is unchained.
+   next: the word after the exit's, NULL if there is none. */
+#define HV_JIT_PAD 0xd5032fffu /* hint #127 */
+extern uint64_t hv_exits_fell, hv_exits_jumped; /* how many became which, roughly (no lock) */
+static inline uint32_t hv_exit_word(int64_t off, const uint32_t *next) {
+    if (off == 1 || (off == 2 && next && *next == HV_JIT_PAD)) {
+        hv_exits_fell++;
+        if (hv_knob[HV_K_FALLTHRU]) return 0xd503201fu;
+    } else {
+        hv_exits_jumped++;
+    }
+    return 0x14000000u | (uint32_t)(off & 0x3ffffff);
+}
 
 #endif

@@ -76,6 +76,7 @@ typedef struct HvVmapple {
     HvVirtioUsb *vusb;       /* the USB device port an installer talks to (installer boots only) */
     uint8_t *cfg, *rom, *ram;
     uint64_t ram_size;
+    int ram_blank; /* set by the host: no CPU ran and nothing is in RAM yet (hv_state_load reads a state once then, not twice) */
     int ram_fd;              /* the file under guest RAM, kept open for the balloon's holes, or -1 */
     uint64_t panic_events;   /* last pvpanic event the guest reported */
     void (*poll)(void);      /* extra device work on the CPU thread each tick (Mac PVG) */

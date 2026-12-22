@@ -70,13 +70,14 @@ void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags);
    itself and be waited for. Its branch cache is still target's own business. */
 /* asid -1: all. 1: done; 0: raced the target's own page walk or cache fill
    (try again); -1: the target has to do it itself. */
-int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid);       /* just the cached branch targets in the page */
+/* *live is set (never cleared) when target had the page in its TLB for data: an access of its may be under way. */
+int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid, int *live);       /* just the cached branch targets in the page */
 /* The same for npages pages from va in one go (big range TLBIs; HV_RANGE_DROP sets how big). */
-int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid);
+int hv_tlbi_drop_remote_range(HvCpu *target, uint64_t va, uint64_t npages, int asid, int *live);
 void hv_ijc_drop_range(HvCpu *cpu, uint64_t va, uint64_t len, int asid);
 void hv_ucode_add(HvCpu *cpu, uint64_t va); /* a user target was cached in this page (current address space) */
 void hv_tlb_protect_code(HvCpu *cpu, const uint8_t *host_page);
-void hv_tlb_protect_code_page(HvCpu *cpu, struct HvRam *ram, uint64_t pg); /* the same, through the page's write hints */
+int hv_tlb_protect_code_page(HvCpu *cpu, struct HvRam *ram, uint64_t pg); /* the same, through the page's write hints; whether it may have been writable */
 
 /* Translates for a C access of `len` bytes that stays inside one 16 KB page,
    filling the TLB when the page is ordinary RAM. Returns 0 and sets *pa, or the

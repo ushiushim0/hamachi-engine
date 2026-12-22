@@ -17,6 +17,7 @@
 #include "mmu.h"
 #include "sysreg.h"
 #include "translate.h"
+#include "warm.h"
 #include "emulate.h"
 
 /* The translation statistics' record of code translated before (lookup): emptied by a full flush. */
@@ -260,6 +261,7 @@ void hv_flush_blocks(HvMachine *m) {
         hv_far_adrp = hv_knob[HV_K_FAR_ADRP] != 0;
     }
     m->stats.block_flushes++;
+    m->stats.flush_all++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -447,6 +449,13 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
                 hot_sr = 1;
         }
     }
+    /* Not for the shared region's hot code: the list knows nothing of the keep area, where that belongs. */
+    if (!hot_sr && m->warm && hv_knob[HV_K_WARM] > 0 && hv_warm_stream(cpu, (int)(ram - m->ram), (uint32_t)pg, va, kva, flags) > 0 &&
+        (b = find(m, h, kva, pa, flags, __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE)))) {
+        hv_note_ahead_used(m, b);
+        jc[j].va = va, jc[j].b = b;
+        return b;
+    }
     int keep = ((flags & HV_BLOCK_EL1) || hot_sr) && m->keep_end > m->keep_base; /* kernel + hot dyld shared cache */
     int shared = hv_share_ok(ram, va, pa, flags);
     int ahead_max = (m->chain && !m->trace) ? hv_knob[HV_K_AHEAD] : 0;
@@ -460,13 +469,7 @@ retry_lookup:
        before its code is read (so a write after that, or the IC IVAU after it,
        invalidates what we make), and without the lock (it may scan every CPU's
        TLB; two CPUs doing it at once is harmless). */
-    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) {
-        __atomic_store_n(&ram->code_pages[pg], 1, __ATOMIC_SEQ_CST); /* before the TLBs: see the end of tlb_fill */
-        m->stats.code_protects++;
-        for (int i = 0; i < m->ncpus; i++) /* in every CPU's TLB, or a write from another CPU goes unnoticed */
-            if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
-        gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
-    }
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_ACQUIRE) != HV_CODE_PAGE) hv_code_protect(m, cpu, ram, pg);
     /* HV_CODE_MASK: writes to this page that miss its code leave its blocks (hv_phys_write); one running while this
        block is made may have changed what it reads, so they are counted first (before the mask: see below). */
     uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_ACQUIRE) : 0;
@@ -807,6 +810,119 @@ flush:
     return NULL;
 }
 
+/* HV_WARM: as lookup's batch, from a list of starts instead of what follows a miss. A page of theirs may be in no CPU's
+   TLB, so everything comes from its physical address; what a block is made from is the page as it is now. */
+int hv_warm_batch(HvCpu *cpu, HvWarm *w, const uint32_t *start, int n, int *made) {
+    HvMachine *m = cpu->m;
+    static __thread HvBlock bb[HV_WARM_BATCH];
+    static __thread HvAheadBatch batch;
+    struct { uint32_t page, pg, gen, ws, flags; int skip, shared; HvRam *ram; uint64_t kpage, pa, bits; const uint32_t *host; } P[HV_WARM_BATCH], *p = P;
+    int np = 0, nb = 0, i = 0, keep0 = 0, mask_code = hv_knob[HV_K_CODEMASK];
+    *made = 0;
+    if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) || __atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) return 0;
+    if (n > HV_WARM_BATCH) n = HV_WARM_BATCH;
+    uint32_t jit_gen0 = __atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE);
+    uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0, insns = 0, hot_w = 0, cold_w = 0;
+    size_t used0 = m->seg_used + m->keep_used;
+    for (; i < n; i++) {
+        uint32_t page = start[i] >> HV_WARM_WORD_BITS, at = start[i] & ((1u << HV_WARM_WORD_BITS) - 1);
+        if (!np || p->page != page) {
+            for (p = P; p < P + np && p->page != page; p++) ;
+            if (p == P + np) { /* new to the batch: at most one a start, so there is room */
+                int r;
+                *p = (__typeof__(*p)){.page = page, .flags = w->page[page].flags};
+                np++;
+                if (hv_warm_where(cpu, w, page, &p->kpage, &r, &p->pg) != 0) p->skip = 1;
+                else {
+                    HvRam *ram = p->ram = &m->ram[r];
+                    p->pa = ram->pa + ((uint64_t)p->pg << HV_TLB_PAGE_BITS);
+                    p->gen = __atomic_load_n(&ram->page_gen[p->pg], __ATOMIC_ACQUIRE); /* first, as in lookup */
+                    if (__atomic_load_n(&ram->code_pages[p->pg], __ATOMIC_ACQUIRE) != HV_CODE_PAGE) hv_code_protect(m, cpu, ram, p->pg);
+                    uint32_t we = mask_code ? __atomic_load_n(&ram->code_wend[p->pg], __ATOMIC_ACQUIRE) : 0;
+                    p->ws = mask_code ? __atomic_load_n(&ram->code_wstart[p->pg], __ATOMIC_ACQUIRE) : 0;
+                    p->skip = p->ws != we; /* being written: whoever runs it makes it */
+                    p->host = (const uint32_t *)(const void *)(ram->host + ((uint64_t)p->pg << HV_TLB_PAGE_BITS));
+                    p->shared = hv_share_ok(ram, p->kpage, p->pa, p->flags);
+                }
+            }
+        }
+        if (p->skip) continue;
+        int keep = (p->flags & HV_BLOCK_EL1) && m->keep_end > m->keep_base;
+        if (nb && keep != keep0) break; /* another area: a batch is one piece of one */
+        uint64_t va = p->kpage + 4ull * at, pa = p->pa + 4ull * at;
+        if (va == m->stop_pc || va == m->stop_pc2 || find(m, hash_of(va, pa, p->flags), va, pa, p->flags, p->gen)) continue;
+        if (nb && (!hv_translate_batch_has_room(m, &batch) || __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED))) break;
+        bb[nb] = (HvBlock){
+            .va = va, .pa = pa, .flags = p->flags, .gen = p->gen, .ram = (uint8_t)(p->ram - m->ram + 1), .pg = p->pg,
+            .maker = cpu->index + 1, .jit_gen = jit_gen0, .shared = (uint8_t)p->shared, .keep = (uint8_t)keep,
+        };
+        if (hv_translate_emit(m, &bb[nb], p->host + at, (1u << (HV_TLB_PAGE_BITS - 2)) - at) != 0) continue;
+        if (hv_translate_place_deferred(m, &bb[nb], &batch, nb == 0) != 0) {
+            if (nb) break; /* the rest of the chunk is too small: the next batch gets a new one */
+            int want = keep ? 4 : 2;
+            if (keep && m->nkseg < 2) continue; /* never empty the kernel's only segment for this */
+            pthread_mutex_lock(&m->tr_mu);
+            if (__atomic_load_n(&m->jit_gen, __ATOMIC_ACQUIRE) == jit_gen0) __atomic_fetch_or(&m->flush_pending, want, __ATOMIC_SEQ_CST);
+            pthread_mutex_unlock(&m->tr_mu);
+            hv_machine_kick_all(m);
+            return 0;
+        }
+        if (mask_code) p->bits |= hv_code_bits(pa, 4ull * hv_translate_last_read(&bb[nb]));
+        hot_w += hv_translate_last_hot_words(), cold_w += hv_translate_last_cold_words();
+        insns += bb[nb].ninsns;
+        keep0 = keep;
+        nb++;
+    }
+    if (!nb) return i;
+    /* Marked, then looked for writes, as in lookup. A page written while it was read (hardly ever): whoever runs the
+       batch's blocks makes them. */
+    int written = 0;
+    for (p = P; p < P + np; p++) {
+        if (p->skip) continue;
+        if (mask_code && p->bits) {
+            __atomic_fetch_or(&p->ram->code_mask[p->pg], p->bits, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&p->ram->code_spared[p->pg], 0, __ATOMIC_RELAXED);
+        }
+        if (mask_code) written |= __atomic_load_n(&p->ram->code_wstart[p->pg], __ATOMIC_SEQ_CST) != p->ws;
+        written |= __atomic_load_n(&p->ram->page_gen[p->pg], __ATOMIC_ACQUIRE) != p->gen;
+    }
+    if (written || __atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST)) {
+        hv_translate_batch_rollback(m, &batch);
+        return written ? i : 0;
+    }
+    hv_translate_batch_chain_and_finish(m, &batch, bb, nb, cpu->index + 1);
+    pthread_mutex_lock(&m->tr_mu);
+    for (p = P; p < P + np; p++) written |= !p->skip && __atomic_load_n(&p->ram->page_gen[p->pg], __ATOMIC_ACQUIRE) != p->gen;
+    if (m->flush_pending || (uint32_t)m->nblocks + (uint32_t)nb > m->max_blocks || written) {
+        int again = m->flush_pending != 0;
+        pthread_mutex_unlock(&m->tr_mu);
+        hv_translate_batch_rollback(m, &batch);
+        return again ? 0 : i;
+    }
+    uint32_t seq = __atomic_add_fetch(&m->code_seq, 1, __ATOMIC_RELEASE);
+    for (int k = nb - 1; k >= 0; k--) {
+        uint32_t h = hash_of(bb[k].va, bb[k].pa, bb[k].flags);
+        if (find(m, h, bb[k].va, bb[k].pa, bb[k].flags, bb[k].gen)) continue; /* a CPU ran into it meanwhile */
+        HvBlock *b = &m->blocks[m->nblocks++];
+        *b = bb[k];
+        b->seq = seq;
+        b->ahead = 2; /* until it runs: it did in another life */
+        b->next = m->hash[h];
+        __atomic_store_n(&m->hash[h], b, __ATOMIC_RELEASE);
+        m->stats.translations++;
+        if (b->keep) m->stats.kept++;
+        ++*made;
+    }
+    if (m->stats_interval) {
+        m->stats.translate_ticks += mach_absolute_time() - t0;
+        m->stats.translated_insns += insns;
+        m->stats.translated_words += m->seg_used + m->keep_used - used0;
+        m->stats.words_hot += hot_w, m->stats.words_cold += cold_w;
+    }
+    pthread_mutex_unlock(&m->tr_mu);
+    return i;
+}
+
 /* WFE. xnu's spin loops arm the exclusive monitor on the lock word (LDAXR)
    and wait for it to change; leaving for the dispatcher every time made a
    waiting CPU spin through it (a hundred thousand times a second). Wait here
@@ -1067,7 +1183,7 @@ static void degroup_group_site(HvCpu *cpu, HvColdSite *site, uint64_t actual_pc)
     uint32_t h = hash_of(kva, pa, flags);
     uint32_t gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     /* Ensure the page is still write-protected as code; otherwise a concurrent hv_invalidate_code() already cleared it. */
-    if (!__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST)) goto abort_claim;
+    if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_SEQ_CST) != HV_CODE_PAGE) goto abort_claim;
 
     int mask_code = hv_knob[HV_K_CODEMASK];
     uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_SEQ_CST) : 0;
@@ -1347,6 +1463,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     /* Sleep until the next timer event or until a device thread has work for us. */
     hv_big_unlock(m); /* let the other CPUs run while this one sleeps */
     park(cpu);
+    hv_code_checks(cpu); /* asked until now; whoever asks from here on sees it parked, or wakes it */
     /* A thread on another CPU often has something for this one microseconds later
        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
        thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
@@ -1495,7 +1612,7 @@ static void print_stats(HvCpu *cpu, int force) {
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3, RATE(helper[HV_OP_EMUL]),
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
-            RATE(flush_ic), RATE(flush_full), m->nblocks, m->seg_cur, m->nseg, (double)m->seg_used * 4 / (1 << 20), m->kseg_cur + 1, m->nkseg, (double)m->keep_used * 4 / (1 << 20), (unsigned long long)s->flush_full, (unsigned long long)s->flush_segment, (unsigned long long)s->flush_keep, RATE(kept), RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            RATE(flush_ic), RATE(flush_full), m->nblocks, m->seg_cur, m->nseg, (double)m->seg_used * 4 / (1 << 20), m->kseg_cur + 1, m->nkseg, (double)m->keep_used * 4 / (1 << 20), (unsigned long long)s->flush_all, (unsigned long long)s->flush_segment, (unsigned long long)s->flush_keep, RATE(kept), RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;
@@ -1597,7 +1714,8 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(retrans_cause[0][0]), RATE(retrans_cause[0][1]), RATE(retrans_cause[0][2]), RATE(retrans_cause[1][0]), RATE(retrans_cause[1][1]),
                 RATE(retrans_cause[1][2]), RATE(retrans_cause[2][0]), RATE(retrans_cause[2][1]), RATE(retrans_cause[2][2]), RATE(smc_by[0]), RATE(smc_by[1]),
                 RATE(smc_by[2]));
-        fprintf(stderr, "  chains out of a branch's reach (through the far jump) %.0f/s\n", RATE(chained_far));
+        fprintf(stderr, "  chains out of a branch's reach (through the far jump) %.0f/s; to the next word %llu of %llu\n", RATE(chained_far),
+                (unsigned long long)hv_exits_fell, (unsigned long long)(hv_exits_fell + hv_exits_jumped));
         fprintf(stderr, "  writes to code pages that missed the code %.0f/s; translations made again for a write meanwhile %.0f/s\n", RATE(code_writes_spared),
                 RATE(code_reads_raced));
         fprintf(stderr, "  code changes/s: no cached target into the page %.0f, that VA page's targets dropped %.0f, all dropped %.0f\n",
@@ -1621,8 +1739,8 @@ static void print_stats(HvCpu *cpu, int force) {
             }
         }
         fprintf(stderr, "  user light fills: shared region %.0fK/s, elsewhere %.0fK/s\n", RATE(light_region[0]) / 1e3, RATE(light_region[1]) / 1e3);
-        fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f\n", RATE(protect_kind[0]),
-                RATE(protect_kind[1]), RATE(protect_kind[2]));
+        fprintf(stderr, "  code-page protects/s: none %.0f, one entry %.0f, whole-TLB scans %.0f; late stores %.1f; remote drops of pages in use %.0f\n", RATE(protect_kind[0]),
+                RATE(protect_kind[1]), RATE(protect_kind[2]), RATE(code_late), RATE(drop_live));
         fprintf(stderr, "  fast resume refused/s: state %.0f, exit request %.0f, interrupt %.0f, timer %.0f, not cached %.0f\n", RATE(fr_fail[0]),
                 RATE(fr_fail[1]), RATE(fr_fail[2]), RATE(fr_fail[3]), RATE(fr_fail[4]));
         fprintf(stderr, "  WFE waits in place %.0f/s; exits chained as placed %.0f/s; SVC/ERET resumed in place %.0f/s\n", RATE(wfe_waits),
@@ -1631,6 +1749,7 @@ static void print_stats(HvCpu *cpu, int force) {
                 RATE(lookup_misses), RATE(cache_cleans), RATE(ahead_made),
                 (unsigned long long)s->ahead_used, (unsigned long long)s->ahead_made,
                 s->ahead_made ? 100.0 * (double)s->ahead_used / (double)s->ahead_made : 0.0);
+        if (s->streams) fprintf(stderr, "  misses in the list %llu, blocks made with them %llu\n", (unsigned long long)s->streams, (unsigned long long)s->streamed);
         fprintf(stderr, "  exit requests/s: TLBI posts %.0f, wakes %.0f (of them device work %.0f), kick all %.0f, own %.0f\n",
                 RATE(kick_src[0]), RATE(kick_src[1]), RATE(kick_src[3]), RATE(kick_src[2]), RATE(kick_src[4]));
         fprintf(stderr, "  light refills %.0fK/s, light branch-cache fills %.0fK/s, page entries back %.0fK/s, chained to other pages %.0f/s\n", RATE(refills) / 1e3,
@@ -1713,7 +1832,7 @@ static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_fa
         }
         if (m->stats_interval) m->stats.chained_far++;
     }
-    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+    uint32_t insn = hv_exit_word(off, site + 1);
     hv_jit_write(&m->jit, site, &insn, 4);
     if (do_finish) hv_jit_finish_m(m, site, 1);
     return site;
@@ -1806,6 +1925,14 @@ static void wait_while_off(HvCpu *cpu) {
     pthread_mutex_lock(&p->wake_mu);
     __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
     while (__atomic_load_n(&cpu->off, __ATOMIC_ACQUIRE) && !cpu->halted) {
+        if (__atomic_load_n(&p->ncode_check, __ATOMIC_SEQ_CST)) { /* its last stores: nobody else looks after them */
+            __atomic_store_n(&cpu->parked_off, 0, __ATOMIC_SEQ_CST); /* CPU_ON must not reset it meanwhile */
+            pthread_mutex_unlock(&p->wake_mu);
+            hv_code_checks(cpu);
+            pthread_mutex_lock(&p->wake_mu);
+            __atomic_store_n(&cpu->parked_off, 1, __ATOMIC_SEQ_CST);
+            continue;
+        }
         p->wake_pending = 0;
         pthread_cond_wait(&p->wake_cv, &p->wake_mu);
     }
@@ -1830,6 +1957,7 @@ static void stop_the_world(HvCpu *cpu) {
             int busy = 0;
             for (int i = 0; i < m->ncpus; i++)
                 if (m->cpus[i] && m->cpus[i] != cpu && __atomic_load_n(&m->cpus[i]->pc_state->active, __ATOMIC_SEQ_CST)) busy = 1;
+            busy |= __atomic_load_n(&m->list_reader, __ATOMIC_SEQ_CST);
             if (!busy) break;
             hv_cpu_process_requests(cpu); /* one of them may be waiting on a TLBI of ours */
             if (spins > 100) sched_yield();
@@ -1893,6 +2021,7 @@ void hv_machine_resume(HvMachine *m) {
 }
 
 void hv_machine_reset_after_load(HvMachine *m) {
+    hv_warm_drop(m);
     pthread_mutex_lock(&m->tr_mu);
     hv_flush_blocks(m);
     pthread_mutex_unlock(&m->tr_mu);
@@ -2036,6 +2165,7 @@ static int run_loop(HvCpu *cpu, int one) {
            before the requests are read: one posted in between keeps its exit_req. */
         kicked |= __atomic_exchange_n(&cpu->exit_req, 0, __ATOMIC_SEQ_CST) != 0;
         hv_cpu_process_requests(cpu);
+        hv_code_checks(cpu);
         if (cpu->halted) return HV_EXIT_HALT;
         if (cpu->off) {
             wait_while_off(cpu); /* comes back after CPU_ON, reset to its entry point */

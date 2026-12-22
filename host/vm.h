@@ -62,6 +62,9 @@ int hv_vm_suspend(const char *path);
    Mac as usual. BROKEN: half done, the machine must not be started. A state is used once. */
 enum { HV_RESUME_NONE, HV_RESUME_DONE, HV_RESUME_REFUSED, HV_RESUME_BROKEN };
 int hv_vm_resume(const char *path);
+/* Before hv_vm_start: the file with the list of what this Mac ran before (core/warm.h). It is read now and written
+   again now and then, when the Mac is suspended and when it ends. */
+void hv_vm_code_list(const char *path);
 /* Call on a thread before it runs guest code (hv_vm_start's threads do): see vm.c. */
 void hv_vm_prepare_cpu_thread(void);
 /* That, and the scheduling class the guest's CPUs run at. */

@@ -1,3 +1,4 @@
+#include "codekeep.h"
 #include "state.h"
 
 #include <dirent.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __ANDROID__
@@ -1290,7 +1292,7 @@ static void *ram_worker(void *opaque) {
                 pthread_mutex_unlock(&ctx->mu);
                 break;
             }
-        } else if (arg->mode == 3) {
+        } else if (arg->mode >= 3) { /* 4: checked on the way, into memory that is still blank */
             const RamChunkDesc *cd = &ctx->chunks[c];
             uint64_t chunk_first_pg = (uint64_t)c * HV_STATE_CHUNK_PAGES;
             uint64_t total_pages = ctx->b->ram_size / HV_STATE_PAGE;
@@ -1298,6 +1300,14 @@ static void *ram_worker(void *opaque) {
             if (chunk_end_pg > total_pages) chunk_end_pg = total_pages;
 
             if (cd->data_len && pread_all(ctx->fd, stage, (size_t)cd->data_len, cd->data_off, &ctx->direct_used, &ctx->mu) != 0) {
+                pthread_mutex_lock(&ctx->mu);
+                ctx->err = 1;
+                pthread_mutex_unlock(&ctx->mu);
+                break;
+            }
+            uint8_t digest[32];
+            if (arg->mode == 4) sha256_buf(stage, (size_t)cd->data_len, digest);
+            if (arg->mode == 4 && memcmp(digest, cd->sha256, 32) != 0) {
                 pthread_mutex_lock(&ctx->mu);
                 ctx->err = 1;
                 pthread_mutex_unlock(&ctx->mu);
@@ -1431,10 +1441,23 @@ int hv_state_save_stop(HvVmapple *b, const char *path) {
     return state_save(b, path, 1);
 }
 
+/* The translations kept with a state (codekeep.h) are for its memory and this build. */
+static void code_name(const char *path, char *out, size_t len) { snprintf(out, len, "%s.code", path); }
+static void code_key(const StateHeader *h, uint8_t out[32]) {
+    Sha256Ctx c;
+    uint8_t build[32];
+    compute_build_id(build);
+    sha256_init(&c);
+    sha256_update(&c, build, 32);
+    sha256_update(&c, h->sections_sha256, 32);
+    sha256_update(&c, h->ram_table_sha256, 32);
+    sha256_final(&c, out);
+}
+
 void hv_state_discard(const char *path) {
     char p[1200], dir[1100];
-    static const char *const ends[] = {"", ".root", ".aux"};
-    for (int i = 0; i < 3; i++) {
+    static const char *const ends[] = {"", ".root", ".aux", ".code"};
+    for (int i = 0; i < 4; i++) {
         snprintf(p, sizeof p, "%s%s", path, ends[i]);
         unlink(p);
     }
@@ -1456,7 +1479,8 @@ void hv_state_sweep(const char *path) {
     for (struct dirent *e; (e = readdir(d));) {
         if (strncmp(e->d_name, base, n)) continue;
         const char *rest = e->d_name + n;
-        if (strncmp(rest, ".tmp.", 5) && strncmp(rest, ".consumed.", 10)) continue;
+        if (strncmp(rest, ".tmp.", 5) && strncmp(rest, ".consumed.", 10) && strcmp(rest, ".code.tmp") &&
+            (strcmp(rest, ".code") || access(path, F_OK) == 0)) continue; /* the translations go with their state */
         char p[1400];
         snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
         unlink(p);
@@ -1603,6 +1627,19 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
     fprintf(stderr, "hengevm: state: stopped in %llu ms, devices and GPU %llu, looked for pages in use %llu, %llu MB of memory written in %llu, the rest %llu\n",
             (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(t3 - t2), (unsigned long long)(hdr.ram_data_len >> 20),
             (unsigned long long)(t4 - t3), (unsigned long long)(now_ms() - t4));
+    if (stop) {
+        char code[1200];
+        uint8_t key[32];
+        uint64_t t = now_ms();
+        code_name(path, code, sizeof code), code_key(&hdr, key);
+        struct stat st = {0};
+        /* Up to about 1 GB, and only to save time: never the last of the storage. */
+        struct statvfs vfs;
+        int room = statvfs(path, &vfs) != 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize > 3ull << 30;
+        int kept = room && hv_code_save(b->m, code, key) == 0 && stat(code, &st) == 0;
+        if (!room) unlink(code);
+        fprintf(stderr, "hengevm: state: translations %s, %llu MB, %llu ms\n", kept ? "kept" : "not kept", (unsigned long long)st.st_size >> 20, (unsigned long long)(now_ms() - t));
+    }
 
 out:
     if (fd >= 0) close(fd);
@@ -1747,7 +1784,13 @@ int hv_state_load(HvVmapple *b, const char *path) {
     ctx.chunks = chunks;
     ctx.runs = runs;
     uint64_t t0 = now_ms();
-    if (run_ram_workers(&ctx, NULL, 2) != 0) REFUSE("the memory is damaged or unreadable");
+    if (!b->ram_blank && run_ram_workers(&ctx, NULL, 2) != 0) REFUSE("the memory is damaged or unreadable");
+    /* A machine that never ran has nothing to lose: one pass checks each piece and puts it in place, half the reading.
+       The state counts as used only after it, so a damaged one still ends as refused, with blank memory again. */
+    if (b->ram_blank && run_ram_workers(&ctx, NULL, 4) != 0) {
+        punch_ram_gap(b, 0, b->ram_size / HV_STATE_PAGE);
+        REFUSE("the memory is damaged or unreadable");
+    }
     uint64_t t1 = now_ms();
 
     /* One-use-only commit point: rename away and fsync directory before mutating guest state. */
@@ -1762,7 +1805,8 @@ int hv_state_load(HvVmapple *b, const char *path) {
 
     /* Pass 2: restore RAM chunks and keep zero/ballooned gaps as holes. */
     hv_virtio_snd_quiesce(b->snd);
-    if (run_ram_workers(&ctx, NULL, 3) != 0) goto out;
+    if (!b->ram_blank && run_ram_workers(&ctx, NULL, 3) != 0) goto out;
+    b->ram_blank = 0;
     uint64_t t2 = now_ms();
 
     /* Apply all device, CPU, ROM, clock, and optional GPU sections. */
@@ -1771,6 +1815,12 @@ int hv_state_load(HvVmapple *b, const char *path) {
     if (!getenv("HV_STATE_FROM")) calendar_advance(&ctx.calendar, hv_clock_away_ns); /* measuring: always the same time, or the jobs that came due meanwhile run too */
     hv_pcie_rebuild_lines(b->pcie);
     hv_machine_reset_after_load(b->m);
+    uint64_t t3 = now_ms();
+    char code[1200];
+    uint8_t key[32];
+    code_name(path, code, sizeof code), code_key(&hdr, key);
+    if (hv_code_load(b->m, code, key) == 0) fprintf(stderr, "hengevm: state: %d translations put back in %llu ms\n", b->m->nblocks, (unsigned long long)(now_ms() - t3));
+    if (!keep) unlink(code);
     hv_gicv3_update(b->gic);
     for (int i = 0; i < b->ncpus; i++) {
         b->cpu[i].timer_due = hv_timer_update(b->gic, &b->cpu[i]);

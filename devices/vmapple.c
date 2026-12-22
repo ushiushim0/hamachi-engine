@@ -1,3 +1,4 @@
+#include "codekeep.h"
 #include "vmapple.h"
 #include "pvg_lite.h"
 
@@ -295,8 +296,14 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
 #endif
         if (fd >= 0) {
             if (!is_memfd) unlink(ram_file);
-            if (ftruncate(fd, (off_t)ram_size) == 0)
-                b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (ftruncate(fd, (off_t)ram_size) != 0) {
+                close(fd);
+                fd = -1;
+            }
+        }
+        if (fd >= 0) {
+            b->ram = m->fix ? hv_fix_map(HV_FIX_RAM, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd) : MAP_FAILED;
+            if (b->ram == MAP_FAILED) m->fix = 0, b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (b->ram != MAP_FAILED) b->ram_fd = fd; /* the balloon punches holes in it */
             else close(fd);
         }
@@ -312,12 +319,14 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
             }
         }
     }
-    if (b->ram == MAP_FAILED) b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (b->ram == MAP_FAILED && m->fix) b->ram = hv_fix_map(HV_FIX_RAM, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1);
+    if (b->ram == MAP_FAILED) m->fix = 0, b->ram = mmap(NULL, ram_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->ram == MAP_FAILED) return -1;
 #ifdef __ANDROID__
     hv_android_ram_fd = b->ram_fd, hv_android_ram_base = b->ram, hv_android_ram_size = ram_size;
 #endif
-    b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    b->rom = m->fix ? hv_fix_map(HV_FIX_ROM, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1) : MAP_FAILED;
+    if (b->rom == MAP_FAILED) m->fix = 0, b->rom = mmap(NULL, ROM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (b->rom == MAP_FAILED) return -1;
     /* QEMU maps the firmware as RAM, and so do we. */
     hv_machine_add_ram(m, VMAPPLE_FIRMWARE, ROM_SIZE, b->rom, 0);

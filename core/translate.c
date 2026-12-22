@@ -1920,7 +1920,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     put(e, LDR_X(6, 6, 0));
     put(e, ADD_LSL(r, r, 6, 0));
     }
-    if (__atomic_load_n(&hv_counter_has_offset, __ATOMIC_ACQUIRE)) {
+    if (e->m->fix || __atomic_load_n(&hv_counter_has_offset, __ATOMIC_ACQUIRE)) { /* fix: this code may be put back in a resumed machine, whose counter has one */
         int tmp = (r == 6) ? 7 : 6;
         put_lit(e, tmp, (uint64_t)(uintptr_t)&hv_counter_offset);
         put(e, LDR_X(tmp, tmp, 0));
@@ -2739,6 +2739,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     plan_groups(e, code, max, b->va);
     uint32_t i = 0;
     int ended = 0;
+    /* HV_ITOUCH=n (1: every block, n: one in n): the block prefetches its own first line as data. Oryon keeps the translation of
+       an instruction fetch only in its small instruction TLB; the big one is filled by data accesses, and then serves both. */
+    uint32_t itouch = (uint32_t)hv_knob[HV_K_ITOUCH];
+    if (itouch && (itouch == 1 || (uint32_t)((b->va * 0x9e3779b97f4a7c15ull) >> 40) % itouch == 0)) put(e, 0xd8000002u); /* prfm pldl2keep, . */
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
@@ -2811,7 +2815,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t pool_at = e->n;
     uint32_t ncold = e->n + e->npool * 2;
     cold_off(e);
-    if (e->n & 1) put(e, 0xd503201f);
+    if (e->n & 1) put(e, HV_JIT_PAD);
     if (e->flat) e->ncold = 0, e->nhot = ncold;
     else e->ncold = ncold, e->nhot = e->n;
     if (e->nhot > MAX_WORDS || e->ncold > MAX_WORDS || e->overflow) return -1;
@@ -2845,6 +2849,8 @@ int hv_encode_far_adrp(uint32_t out[3], const uint32_t *rx_far, const uint32_t *
 }
 
 /* A B, B.cond, CBZ or CBNZ now going off words away, if it reaches. 1 if it does. */
+uint64_t hv_exits_fell, hv_exits_jumped;
+
 int hv_branch_retarget(uint32_t *w, int64_t off) {
     uint32_t op = *w;
     if ((op & 0x7c000000) == B_OP) {
@@ -3194,6 +3200,7 @@ int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, i
                 .stub_rx = stub_rx,
                 .cond_rx = cond_rx,
                 .same_page = 1,
+                .from = b,
             };
         }
     }
@@ -3218,14 +3225,14 @@ void hv_translate_batch_chain_and_finish(HvMachine *m, HvAheadBatch *batch, HvBl
             const uint32_t *code = NULL;
             HvBlock *tb = NULL;
             for (int j = 0; j < nbatch; j++) {
-                if (blocks[j].va == s->target) {
+                if (blocks[j].va == s->target && blocks[j].flags == s->from->flags && blocks[j].pg == s->from->pg && blocks[j].ram == s->from->ram) {
                     code = blocks[j].code;
                     break;
                 }
             }
-            if (!code && nbatch > 0 && (s->target & ~page_mask) == (blocks[0].va & ~page_mask)) {
-                uint64_t tpa = blocks[0].pa + (s->target - blocks[0].va);
-                tb = hv_block_find(m, hv_block_hash(s->target, tpa, blocks[0].flags), s->target, tpa, blocks[0].flags, blocks[0].gen);
+            if (!code && (s->target & ~page_mask) == (s->from->va & ~page_mask)) {
+                uint64_t tpa = s->from->pa + (s->target - s->from->va);
+                tb = hv_block_find(m, hv_block_hash(s->target, tpa, s->from->flags), s->target, tpa, s->from->flags, s->from->gen);
                 if (tb && tb->maker == maker) code = tb->code;
             }
             if (!code) continue;
@@ -3235,7 +3242,7 @@ void hv_translate_batch_chain_and_finish(HvMachine *m, HvAheadBatch *batch, HvBl
                 uint32_t *far_rx = s->stub_rx - HV_CHAIN_FAR_ADRP_WORDS;
                 int use_far = 0;
                 if (off >= -(1 << 25) && off < (1 << 25)) {
-                    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                    uint32_t insn = hv_exit_word(off, s->site_rx + 1);
                     hv_jit_write(&m->jit, s->site_rx, &insn, 4);
                     patched = 1;
                 } else {
@@ -3264,7 +3271,7 @@ void hv_translate_batch_chain_and_finish(HvMachine *m, HvAheadBatch *batch, HvBl
                 uint32_t *far_rx = s->stub_rx - HV_CHAIN_FAR_WORDS;
                 if (!(off >= -(1 << 25) && off < (1 << 25))) off = far_rx - s->site_rx;
                 if (off >= -(1 << 25) && off < (1 << 25)) {
-                    uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                    uint32_t insn = hv_exit_word(off, s->site_rx + 1);
                     hv_jit_write(&m->jit, s->site_rx, &insn, 4);
                     patched = 1;
                 }
@@ -3353,7 +3360,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             uint32_t *far_buf = (e->site[k].stub_cold ? e->cold : e->hot) + far_off_w;
             int use_far = 0;
             if (off >= -(1 << 25) && off < (1 << 25)) {
-                (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                (e->site[k].cold ? e->cold : e->hot)[at] = hv_exit_word(off, at + 1 < (e->site[k].cold ? e->ncold : e->nhot) ? &(e->site[k].cold ? e->cold : e->hot)[at + 1] : NULL);
                 patched = 1;
             } else {
                 int64_t foff = far_rx - ((e->site[k].cold ? cold : dst) + at);
@@ -3377,7 +3384,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
             const uint32_t *far = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub - HV_CHAIN_FAR_WORDS; /* out of reach: through the slot */
             if (!(off >= -(1 << 25) && off < (1 << 25))) off = far - ((e->site[k].cold ? cold : dst) + at);
             if (off >= -(1 << 25) && off < (1 << 25)) {
-                (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);
+                (e->site[k].cold ? e->cold : e->hot)[at] = hv_exit_word(off, at + 1 < (e->site[k].cold ? e->ncold : e->nhot) ? &(e->site[k].cold ? e->cold : e->hot)[at + 1] : NULL);
                 patched = 1;
             }
             if (e->site[k].has_cond) {

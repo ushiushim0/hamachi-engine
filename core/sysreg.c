@@ -69,9 +69,11 @@ static void hv_switch_pc_note(HvMachine *m, uint64_t pc) {
 #define CNTFRQ       24000000ull
 
 /* HV_VCLOCK: piecewise-linear monotonic virtual clock (24.8 fixed-point rate, 256 = 1.0x). */
-uint64_t hv_counter_offset;
+static uint64_t counter_offset0;
+uint64_t *hv_counter_offset_at = &counter_offset0;
 int hv_counter_has_offset;
-HvVclock hv_vclock __attribute__((aligned(64)));
+static HvVclock vclock0 __attribute__((aligned(64)));
+HvVclock *hv_vclock_at = &vclock0;
 static pthread_mutex_t vclock_mu = PTHREAD_MUTEX_INITIALIZER;
 static int vclock_inited;
 static uint64_t vclock_epoch_h, vclock_epoch_g;
@@ -130,6 +132,12 @@ void hv_clock_set(uint64_t guest_counter, uint64_t rate) {
     vclock_last_wfi_ticks = 0;
     vclock_busy_streak = 0;
     pthread_mutex_unlock(&vclock_mu);
+}
+
+void hv_clock_home(void) {
+    if (hv_counter_offset_at == &counter_offset0) return;
+    counter_offset0 = hv_counter_offset, vclock0 = hv_vclock;
+    hv_counter_offset_at = &counter_offset0, hv_vclock_at = &vclock0;
 }
 
 void hv_clock_clear_offset(void) {
@@ -837,9 +845,10 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                    A drop that raced a page walk or cache fill of c's (they are
                    short) is tried again a few times first. */
                 int done = npages > 0, why = !npages ? (by_range ? 1 : 2) : 0;
+                int live = 0;
                 if (done && npages > 1 && hv_knob[HV_K_RANGEDROP] > 0) {
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_range(c, va, npages, asid, &live)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;
@@ -847,12 +856,21 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
                 else for (uint64_t p = 0; done && p < npages; p++) {
                     uint64_t pva = va + (p << HV_TLB_PAGE_BITS);
                     int r = 0;
-                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid)) == 0; t++)
+                    for (int t = 0; t < 4 && (r = hv_tlbi_drop_remote_va(c, pva, asid, &live)) == 0; t++)
                         for (int s = 0; s < 64; s++) __asm__ volatile("yield");
                     done = r == 1;
                     if (r < 0) why = 3;
                 }
-                if (done) continue;
+                if (done) {
+                    /* It had the page mapped for data: an access that passed its check before the drop may still be under
+                       way (its thread asleep, at worst), and the guest is about to give the page to someone else. As the
+                       DSB after a TLBI does, wait until it is past that: out of the block it was in. */
+                    if (live && __atomic_load_n(&c->pc_state->tlb_live, __ATOMIC_SEQ_CST)) {
+                        if (m->stats_interval) m->stats.drop_live++;
+                        if (hv_knob[HV_K_TLBIWAIT]) seq[i] = hv_cpu_post(c, 0);
+                    }
+                    continue;
+                }
                 if (m->stats_interval) m->stats.posted_kind[why]++;
                 seq[i] = hv_cpu_post_tlbi(c, op1, crn, crm, op2, xt);
             }
