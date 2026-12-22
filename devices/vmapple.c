@@ -248,6 +248,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_snd_poll(b->snd);
     hv_virtio_usb_poll(b->vusb);
     hv_virtio_balloon_poll(b->balloon);
+    hv_virtio_vt_poll(b->vt);
     hv_bdif_poll(b->bdif);
     return deadline; /* every GIC state change already updated the CPU's lines */
 }
@@ -368,6 +369,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->vusb = hv_virtio_usb_create(m, b->pcie);
         b->bdif->usb = b->vusb;
     }
+    b->vt = hv_virtio_vt_create(m, b->pcie, b->pvg); /* last: the others keep their PCI slots with and without it */
 
     m->tick = tick;
     m->timer_tick = timer_tick;

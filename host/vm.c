@@ -433,7 +433,7 @@ int hv_vm_suspend(const char *path) {
     int r = hv_state_save_stop(&board, path);
     if (r == 0) { /* the machine stands still for good */
         double tc = secs();
-        int w = list_path[0] ? hv_warm_save(board.m, list_path) : -1;
+        int w = list_path[0] && board.m->nblocks ? hv_warm_save(board.m, list_path) : -1;
         fprintf(stderr, "hengevm: state: list of what ran %s, %.2f s\n", w == 0 ? "kept" : "not kept", secs() - tc);
     }
     fprintf(stderr, "hengevm: state: save %s, %.2f s\n", r == 0 ? "done" : "FAILED", secs() - t);

@@ -809,6 +809,7 @@ static int build_sections(HvVmapple *b, HvStateBuf *out) {
     if (b->mouse) SAVE_SEC("virtio_mouse", hv_virtio_input_save(b->mouse, &tmp));
     if (b->balloon) SAVE_SEC("virtio_balloon", hv_virtio_balloon_save(b->balloon, &tmp));
     if (b->vusb) SAVE_SEC("virtio_usb", hv_virtio_usb_save(b->vusb, &tmp));
+    if (b->vt) SAVE_SEC("virtio_vt", hv_virtio_vt_save(b->vt, &tmp));
     if (b->usb) SAVE_SEC("xhci", hv_xhci_save(b->usb, &tmp));
     if (b->pvg) SAVE_SEC("pvg_lite", hv_pvg_lite_save(b->pvg, &tmp));
 
@@ -862,6 +863,7 @@ static int load_sec_kbd(HvVmapple *b, HvStateReader *r, int dry) { return b->key
 static int load_sec_mouse(HvVmapple *b, HvStateReader *r, int dry) { return b->mouse ? hv_virtio_input_load(b->mouse, r, dry) : -1; }
 static int load_sec_balloon(HvVmapple *b, HvStateReader *r, int dry) { return b->balloon ? hv_virtio_balloon_load(b->balloon, r, dry) : -1; }
 static int load_sec_vusb(HvVmapple *b, HvStateReader *r, int dry) { return b->vusb ? hv_virtio_usb_load(b->vusb, r, dry) : -1; }
+static int load_sec_vt(HvVmapple *b, HvStateReader *r, int dry) { return b->vt ? hv_virtio_vt_load(b->vt, r, dry) : -1; }
 static int load_sec_xhci(HvVmapple *b, HvStateReader *r, int dry) { return b->usb ? hv_xhci_load(b->usb, r, dry) : -1; }
 static int load_sec_pvg(HvVmapple *b, HvStateReader *r, int dry) {
     if (!b->pvg) return -1;
@@ -909,6 +911,7 @@ static int parse_and_process_sections(HvVmapple *b, const uint8_t *data, size_t 
         {"virtio_mouse",    b->mouse != NULL,    0, load_sec_mouse},
         {"virtio_balloon",  b->balloon != NULL,  0, load_sec_balloon},
         {"virtio_usb",      b->vusb != NULL,     0, load_sec_vusb},
+        {"virtio_vt",       b->vt != NULL,       0, load_sec_vt},
         {"xhci",            b->usb != NULL,      0, load_sec_xhci},
         {"pvg_lite",        b->pvg != NULL,      0, load_sec_pvg},
         {"pvg_metal",       0,                   0, load_sec_metal},
@@ -1367,6 +1370,7 @@ static void quiesce_machine(HvVmapple *b) {
     hv_virtio_blk_quiesce(b->aux_blk);
     hv_net_quiesce();
     hv_virtio_snd_quiesce(b->snd);
+    hv_virtio_vt_quiesce(b->vt);
     hv_dev_lock(b->m);
     hv_pl031_tick(b->rtc);
     if (b->usb) hv_xhci_poll(b->usb);
@@ -1497,6 +1501,9 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
     int fd = -1;
     int direct_used = 0;
     int placed = 0; /* the state is under its own name */
+    HvCodeSave *code = NULL;
+    char code_path[1200];
+    uint64_t code_ms = 0;
     size_t tmp_len = strlen(path) + 64;
     char *tmp_path = malloc(tmp_len);
     if (!tmp_path) return -1;
@@ -1537,6 +1544,24 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
 
     uint64_t t2 = now_ms();
     if (build_data_bitmap(b, &data_bitmap) != 0) goto out;
+    if (stop) {
+        /* The translations first, and out of memory with them: 1 to 2 GB. Android ended a machine in the middle of this
+           (2026-12-23), as looking at all of the guest's memory brings back what the phone had compressed. */
+        uint64_t used = 0;
+        for (uint64_t p = 0; p < b->ram_size / HV_STATE_PAGE; p++) used += data_bitmap ? data_bitmap[p] : 1;
+        char dir[1200];
+        snprintf(dir, sizeof dir, "%s", path);
+        char *slash = strrchr(dir, '/');
+        if (slash) slash[1] = 0;
+        /* Up to about 1 GB, and only to save time: never the last of the storage. */
+        struct statvfs vfs;
+        int room = statvfs(slash ? dir : ".", &vfs) != 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize > (3ull << 30) + used * HV_STATE_PAGE;
+        code_name(path, code_path, sizeof code_path);
+        if (room) code = hv_code_save_begin(b->m, code_path);
+        else unlink(code_path);
+        hv_machine_drop_code(b->m);
+        code_ms = now_ms() - t2;
+    }
 
     ctx.b = b;
     ctx.nchunks = (uint32_t)((b->ram_size + HV_STATE_CHUNK_BYTES - 1u) / HV_STATE_CHUNK_BYTES);
@@ -1624,24 +1649,20 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
     if (fsync_dir_of(path) != 0) goto out;
 
     rc = 0;
-    fprintf(stderr, "hengevm: state: stopped in %llu ms, devices and GPU %llu, looked for pages in use %llu, %llu MB of memory written in %llu, the rest %llu\n",
+    fprintf(stderr, "hengevm: state: stopped in %llu ms, devices and GPU %llu, translations and a look for pages in use %llu, %llu MB of memory written in %llu, the rest %llu\n",
             (unsigned long long)(t1 - t0), (unsigned long long)(t2 - t1), (unsigned long long)(t3 - t2), (unsigned long long)(hdr.ram_data_len >> 20),
             (unsigned long long)(t4 - t3), (unsigned long long)(now_ms() - t4));
     if (stop) {
-        char code[1200];
         uint8_t key[32];
-        uint64_t t = now_ms();
-        code_name(path, code, sizeof code), code_key(&hdr, key);
+        code_key(&hdr, key);
         struct stat st = {0};
-        /* Up to about 1 GB, and only to save time: never the last of the storage. */
-        struct statvfs vfs;
-        int room = statvfs(path, &vfs) != 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize > 3ull << 30;
-        int kept = room && hv_code_save(b->m, code, key) == 0 && stat(code, &st) == 0;
-        if (!room) unlink(code);
-        fprintf(stderr, "hengevm: state: translations %s, %llu MB, %llu ms\n", kept ? "kept" : "not kept", (unsigned long long)st.st_size >> 20, (unsigned long long)(now_ms() - t));
+        int kept = hv_code_save_end(code, key) == 0 && stat(code_path, &st) == 0;
+        code = NULL;
+        fprintf(stderr, "hengevm: state: translations %s, %llu MB, %llu ms\n", kept ? "kept" : "not kept", (unsigned long long)st.st_size >> 20, (unsigned long long)code_ms);
     }
 
 out:
+    hv_code_save_end(code, NULL);
     if (fd >= 0) close(fd);
     if (rc != 0) unlink(placed ? path : tmp_path); /* the machine runs on: no state of it may stay */
     if (ctx.chunk_runs) {

@@ -15,6 +15,7 @@
 #include "virtio_blk.h"
 #include "virtio_input.h"
 #include "virtio_usb.h"
+#include "virtio_vt.h"
 #include "xhci.h"
 #include "virtio_net.h"
 #include "virtio_snd.h"
@@ -74,6 +75,7 @@ typedef struct HvVmapple {
     HvVirtioInput *keyboard, *mouse;
     HvXhci *usb;             /* USB controller with the keyboard macOS actually uses */
     HvVirtioUsb *vusb;       /* the USB device port an installer talks to (installer boots only) */
+    HvVirtioVt *vt;          /* video decoding by the phone (NULL where there is none) */
     uint8_t *cfg, *rom, *ram;
     uint64_t ram_size;
     int ram_blank; /* set by the host: no CPU ran and nothing is in RAM yet (hv_state_load reads a state once then, not twice) */

@@ -26,6 +26,8 @@ void hv_debug_el0_in_kernel(HvCpu *cpu, const char *what);
 /* Snapshot/restore quiesce and reset helpers. */
 int hv_machine_pause(HvMachine *m);
 void hv_machine_resume(HvMachine *m);
+/* Every CPU stopped: all translations out of memory (hv_machine_pause's machine runs on without them). */
+void hv_machine_drop_code(HvMachine *m);
 void hv_machine_reset_after_load(HvMachine *m);
 
 #endif

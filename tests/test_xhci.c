@@ -12,6 +12,8 @@ static int irq; void hv_pci_set_intx(HvPciDev *d, int l) { (void)d; irq = l; }
 void hv_pci_init(HvPciDev *d, uint16_t a, uint16_t b, uint32_t c, uint16_t e, uint16_t f) { (void)d; (void)a; (void)b; (void)c; (void)e; (void)f; }
 void hv_pci_add_bar(HvPciDev *d, int b, uint64_t s, int w) { (void)d; (void)b; (void)s; (void)w; }
 int hv_pcie_attach(HvPcie *b, HvPciDev *d) { (void)b; (void)d; return 0; }
+int hv_pci_dev_save(const HvPciDev *d, HvStateBuf *b) { (void)d; (void)b; return 0; }
+int hv_pci_dev_load(HvPciDev *d, HvStateReader *r, int dry) { (void)d; (void)r; (void)dry; return 0; }
 static HvXhci X; static HvMachine *M;
 #define RING(s) (0x10000 + 0x8000 * (s))
 static int segs, size; static uint32_t rd_i, rd_s; static int ccs; static uint64_t next_id, bad;

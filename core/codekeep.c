@@ -160,7 +160,7 @@ static void same_of(const HvMachine *m, Same *s) {
 
 typedef struct {
     HvMachine *m;
-    int fd, direct, save, failed; /* direct: loading, the file past the page cache (-1: not to be had) */
+    int fd, direct, save, failed; /* direct: the file past the page cache (-1: not to be had) */
     Rec *rec;
     uint32_t nrec, next, done; /* saving: nrec places to look at, done of them have a record's bytes in the file */
     uint64_t end;              /* saving: where the next bytes go */
@@ -194,6 +194,12 @@ static int load_bytes(Job *j, const Rec *r, uint8_t *p) {
     return 0;
 }
 
+/* Past the page cache too, where it can be: what is saved is memory the phone is short of. */
+static int save_bytes(Job *j, const Rec *r, uint8_t *p) {
+    if (j->direct >= 0 && !(((uintptr_t)p | r->len) & (ALIGN - 1)) && pwrite(j->direct, p, r->len, (off_t)r->at) == (ssize_t)r->len) return 0;
+    return io(j->fd, 1, p, r->len, r->at);
+}
+
 static void *worker(void *arg) {
     Job *j = arg;
     HvMachine *m = j->m;
@@ -208,7 +214,7 @@ static void *worker(void *arg) {
             if (!r->len) continue;
             r->at = __atomic_fetch_add(&j->end, ((uint64_t)r->len + ALIGN - 1) & ~(uint64_t)(ALIGN - 1), __ATOMIC_RELAXED);
             r->sum = sum_of(p, r->len);
-            if (io(j->fd, 1, p, r->len, r->at) != 0) __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
+            if (save_bytes(j, r, p) != 0) __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
         } else {
             if (load_bytes(j, r, p) != 0 || sum_of(p, r->len) != r->sum) __atomic_store_n(&j->failed, 1, __ATOMIC_RELAXED);
             else if (r->tab == T_CODE) hv_jit_finish(&m->jit, m->jit.base + r->off / 4, (r->len + 3) / 4);
@@ -254,29 +260,38 @@ static uint32_t all_ranges(HvMachine *m, Rec *rec) {
     return n;
 }
 
-int hv_code_save(HvMachine *m, const char *path, const uint8_t key[32]) {
+struct HvCodeSave {
+    char path[1200], tmp[1200];
+    int fd;
+    Header h;
+};
+
+HvCodeSave *hv_code_save_begin(HvMachine *m, const char *path) {
     unlink(path);
-    if (!m->fix || m->nblocks <= 0 || m->gen_checks) return -1;
+    if (!m->fix || m->nblocks <= 0 || m->gen_checks) return NULL;
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i] && m->cpus[i]->pc_state) hv_code_checks(m->cpus[i]); /* stores that were under way: they have landed */
-    if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST)) return -1;
-    char tmp[1200];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    int rc = -1;
-    Header *h = calloc(1, sizeof *h);
+    if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST)) return NULL;
+    HvCodeSave *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    snprintf(s->path, sizeof s->path, "%s", path);
+    snprintf(s->tmp, sizeof s->tmp, "%s.tmp", path);
+    Header *h = &s->h;
     Job j = {.m = m, .direct = -1, .save = 1, .nrec = all_ranges(m, NULL)};
     j.rec = calloc(j.nrec, sizeof *j.rec);
-    j.fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (!h || !j.rec || j.fd < 0) goto out;
+    j.fd = s->fd = open(s->tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+#ifdef O_DIRECT
+    if (j.fd >= 0) j.direct = open(s->tmp, O_WRONLY | O_CLOEXEC | O_DIRECT);
+#endif
+    int rc = -1;
+    if (!j.rec || j.fd < 0) goto out;
     all_ranges(m, j.rec);
-    uint64_t data = (sizeof *h + (uint64_t)j.nrec * sizeof *j.rec + ALIGN - 1) & ~(uint64_t)(ALIGN - 1);
-    j.end = data;
+    j.end = (sizeof *h + (uint64_t)j.nrec * sizeof *j.rec + ALIGN - 1) & ~(uint64_t)(ALIGN - 1);
     if (run(&j) != 0) goto out;
     uint32_t n = 0;
     for (uint32_t i = 0; i < j.nrec; i++)
         if (j.rec[i].len) j.rec[n++] = j.rec[i];
     memcpy(h->magic, MAGIC, 8);
-    memcpy(h->key, key, 32);
     same_of(m, &h->same);
 #define X(f) h->meta.f = m->f;
     META(X)
@@ -287,14 +302,26 @@ int hv_code_save(HvMachine *m, const char *path, const uint8_t key[32]) {
     h->meta.jit_used = m->jit.used, h->meta.jit_limit = m->jit.limit;
     h->recs_at = sizeof *h, h->end = j.end, h->nrec = n;
     h->recs_sum = sum_of(j.rec, (size_t)n * sizeof *j.rec);
-    h->sum = sum_of(h, offsetof(Header, sum));
-    if (io(j.fd, 1, j.rec, (size_t)n * sizeof *j.rec, sizeof *h) != 0 || io(j.fd, 1, h, sizeof *h, 0) != 0 || ftruncate(j.fd, (off_t)j.end) != 0) goto out;
-    if (rename(tmp, path) == 0) rc = 0;
+    if (io(j.fd, 1, j.rec, (size_t)n * sizeof *j.rec, sizeof *h) == 0 && ftruncate(j.fd, (off_t)j.end) == 0) rc = 0;
 out:
-    if (j.fd >= 0) close(j.fd);
-    if (rc != 0) unlink(tmp);
+    if (j.direct >= 0) close(j.direct);
     free(j.rec);
-    free(h);
+    if (rc == 0) return s;
+    hv_code_save_end(s, NULL);
+    return NULL;
+}
+
+int hv_code_save_end(HvCodeSave *s, const uint8_t key[32]) {
+    if (!s) return -1;
+    int rc = -1;
+    if (key) {
+        memcpy(s->h.key, key, 32);
+        s->h.sum = sum_of(&s->h, offsetof(Header, sum));
+        if (io(s->fd, 1, &s->h, sizeof s->h, 0) == 0 && rename(s->tmp, s->path) == 0) rc = 0;
+    }
+    if (s->fd >= 0) close(s->fd);
+    if (rc != 0) unlink(s->tmp);
+    free(s);
     return rc;
 }
 

@@ -2020,6 +2020,13 @@ void hv_machine_resume(HvMachine *m) {
     pthread_mutex_unlock(&m->stw_mu);
 }
 
+void hv_machine_drop_code(HvMachine *m) {
+    while (__atomic_load_n(&m->list_reader, __ATOMIC_SEQ_CST)) usleep(200); /* hv_warm_save is reading the blocks */
+    pthread_mutex_lock(&m->tr_mu);
+    hv_flush_blocks(m);
+    pthread_mutex_unlock(&m->tr_mu);
+}
+
 void hv_machine_reset_after_load(HvMachine *m) {
     hv_warm_drop(m);
     pthread_mutex_lock(&m->tr_mu);

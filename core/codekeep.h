@@ -20,13 +20,19 @@ extern int hv_fix_wanted;
 /* mmap at that very address if it is free, or MAP_FAILED. */
 void *hv_fix_map(uint64_t at, size_t bytes, int prot, int flags, int fd);
 
-/* A machine's table of n entries of size bytes, all 0. keep: it is part of the translations (hv_code_save). */
+/* A machine's table of n entries of size bytes, all 0. keep: it is part of the translations (hv_code_save_begin). */
 void *hv_tab_alloc(struct HvMachine *m, size_t n, size_t size, int keep);
 void hv_tab_free_all(struct HvMachine *m);
 
-/* Both with every CPU stopped. key: 32 bytes that say which state of the guest's memory the code was made from, and by
-   which build. hv_code_load wants the machine freshly reset (hv_machine_reset_after_load), and leaves it so if it fails. */
-int hv_code_save(struct HvMachine *m, const char *path, const uint8_t key[32]);
+/* All with every CPU stopped. key: 32 bytes that say which state of the guest's memory the code was made from, and by
+   which build. Saving is in two steps, as the key is known only when the state is written, and the translations are best
+   out of memory before that (hv_machine_drop_code). hv_code_load wants the machine freshly reset (hv_machine_reset_after_load), and leaves it so if it fails. */
+typedef struct HvCodeSave HvCodeSave;
+HvCodeSave *hv_code_save_begin(struct HvMachine *m, const char *path);  /* NULL: they cannot be kept */
+int hv_code_save_end(HvCodeSave *s, const uint8_t key[32]);             /* key NULL: the state came to nothing, drop the file */
+static inline int hv_code_save(struct HvMachine *m, const char *path, const uint8_t key[32]) {
+    return hv_code_save_end(hv_code_save_begin(m, path), key);
+}
 int hv_code_load(struct HvMachine *m, const char *path, const uint8_t key[32]);
 
 #endif

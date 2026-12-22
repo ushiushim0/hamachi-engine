@@ -10,7 +10,7 @@
    driver notifies. */
 #define HV_VIRTQ_MAX 4
 #define HV_VIRTQ_MAX_SIZE 1024
-#define HV_VIRTQ_MAX_SEGS 128
+#define HV_VIRTQ_MAX_SEGS 160 /* 2 MB of video in 16 KB pages, and its headers */
 
 #define HV_VIRTIO_F_VERSION_1 (1ull << 32)
 
