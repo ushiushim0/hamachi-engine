@@ -221,6 +221,47 @@ void hv_flush_segment(HvMachine *m) {
     empty_segment(m, 0, s);
 }
 
+/* The phone is short of memory (android/host/balloon_auto.c): the segment filled longest ago goes now, not when its turn
+   comes, and its memory goes back: its code, its share of the tables and the end of the block table. What was still in
+   use there is translated again, into the segment being filled. The others and the keep area stay. */
+static void shed_segment(HvMachine *m) {
+    uint32_t s = m->nseg, live = 0;
+    for (uint32_t k = m->nseg - 1; k; k--) { /* the last found is the oldest */
+        uint32_t t = (m->seg_cur + k) % m->nseg;
+        if (m->seg_filled >> t & 1) s = t, live++;
+    }
+    if (s == m->nseg || live <= HV_SHED_KEEP) return;
+    m->stats.block_flushes++;
+    m->stats.flush_shed++;
+    __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
+    size_t before = (size_t)m->nblocks, pg = host_page_size();
+    uint32_t sl = s * m->seg_slots, sh = sl + m->seg_slots;
+    empty_segment(m, 0, s);
+    m->seg_filled &= ~(1ull << s);
+    hv_jit_region_discard(&m->jit, (size_t)s * m->seg_words, m->seg_words);
+    discard_slice(m->blocks, sizeof *m->blocks, (size_t)m->nblocks, before, pg);
+    discard_slice(m->slots, sizeof *m->slots, sl, sh, pg);
+    discard_slice(m->slot_site, sizeof *m->slot_site, sl, sh, pg);
+    discard_slice(m->slot_stub, sizeof *m->slot_stub, sl, sh, pg);
+    discard_slice(m->slot_cond, sizeof *m->slot_cond, sl, sh, pg);
+    discard_slice(m->slot_xa, sizeof *m->slot_xa, sl, sh, pg);
+    discard_slice(m->slot_xpa, sizeof *m->slot_xpa, sl, sh, pg);
+    discard_slice(m->xnext, sizeof *m->xnext, sl, sh, pg);
+    if (m->slot_target) discard_slice(m->slot_target, sizeof *m->slot_target, sl, sh, pg);
+    if (m->cold_sites) discard_slice(m->cold_sites, sizeof(HvColdSite), (size_t)s * m->seg_csites, (size_t)(s + 1) * m->seg_csites, pg);
+}
+
+int hv_machine_shed(HvMachine *m) {
+    uint32_t live = 0;
+    pthread_mutex_lock(&m->tr_mu);
+    for (uint32_t t = 0; t < m->nseg; t++) live += t != m->seg_cur && (m->seg_filled >> t & 1);
+    if (live > HV_SHED_KEEP) __atomic_fetch_or(&m->flush_pending, 8, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&m->tr_mu);
+    if (live <= HV_SHED_KEEP) return 0;
+    hv_machine_kick_all(m);
+    return (int)(live - HV_SHED_KEEP);
+}
+
 /* The keep area is full: on to its next segment. Its hot code, gone with the oldest, is kept again as it is
    translated again (seen_sr; the kernel's always), so what stays there is what is in use now, not what was at boot. */
 void hv_flush_keep_segment(HvMachine *m) {
@@ -1969,6 +2010,7 @@ static void stop_the_world(HvCpu *cpu) {
         else {
             if (what & 2) hv_flush_segment(m);
             if (what & 4) hv_flush_keep_segment(m);
+            if (what & 8) shed_segment(m);
         }
         pthread_mutex_unlock(&m->tr_mu);
         pthread_mutex_lock(&m->stw_mu);

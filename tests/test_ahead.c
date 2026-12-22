@@ -598,6 +598,49 @@ static void test_segment_flushes(void) {
     }
 }
 
+/* ---- Test 4b: segments given up from outside (hv_machine_shed) while two CPUs run the same blocks ---- */
+static int shed_stop;
+static void *shed_thread(void *unused) {
+    (void)unused;
+    while (!__atomic_load_n(&shed_stop, __ATOMIC_RELAXED)) hv_machine_shed(g_m), usleep(300);
+    return NULL;
+}
+
+static void test_shed(void) { /* the program of test_segment_flushes, which is still there */
+    const uint64_t base_pa = RAM_PA + 0x500000;
+    for (int el = 0; el <= 1; el++) {
+        reset_machine_1cpu(4, 1, 0, 4, 25, 2, 8192, 0);
+        g_m->ncpus = 2;
+        g_m->cpus[1] = g_cpu1;
+        hv_cpu_reset_index(g_cpu1, g_m, 1);
+        hv_machine_reset_after_load(g_m);
+        g_m->stop_pc = base_pa + 64ull * PG16;
+        __atomic_store_n(&shed_stop, 0, __ATOMIC_RELAXED);
+        pthread_t st;
+        pthread_create(&st, NULL, shed_thread, NULL);
+        for (int round = 0; round < 6; round++) {
+            g_cpu0->pc = g_cpu1->pc = base_pa;
+            g_cpu0->x[0] = g_cpu1->x[0] = 0;
+            g_cpu0->el = g_cpu1->el = (uint32_t)el;
+            ThreadArg a0 = {g_cpu0, -1}, a1 = {g_cpu1, -1};
+            pthread_t t0, t1;
+            pthread_create(&t0, NULL, run_cpu_thread, &a0);
+            pthread_create(&t1, NULL, run_cpu_thread, &a1);
+            pthread_join(t0, NULL);
+            pthread_join(t1, NULL);
+            check_eq("shed_rc", (uint64_t)(a0.rc == HV_EXIT_HALT && a1.rc == HV_EXIT_HALT), 1);
+            check_eq("shed_x0", g_cpu0->x[0], 64 * 32);
+            check_eq("shed_x1", g_cpu1->x[0], 64 * 32);
+        }
+        __atomic_store_n(&shed_stop, 1, __ATOMIC_RELAXED);
+        pthread_join(st, NULL);
+        if (el == 0) {
+            printf("shed: %llu segments given up, %llu turns\n", (unsigned long long)g_m->stats.flush_shed, (unsigned long long)g_m->stats.flush_segment);
+            check_eq("shed_some", g_m->stats.flush_shed > 0, 1);
+        }
+    }
+}
+
 /* ---- Test 5: HV_SHARE dual-VA execution ---- */
 static void test_share_dual_va(void) {
     pt_next = 0x700000;
@@ -1011,6 +1054,7 @@ int main(void) {
     test_smc_cross_cpu(1);
     test_smc_race_rollback();
     test_segment_flushes();
+    test_shed();
     test_share_dual_va();
     test_warm();
     test_code_keep();

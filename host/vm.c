@@ -468,7 +468,7 @@ void hv_vm_start(int cpu0, void (*on_exit)(int reason)) {
     hv_adpf_start();
     /* HV_BALLOON_AUTO: the balloon (HV_BALLOON) follows the phone's free memory */
     const char *auto_balloon = getenv("HV_BALLOON_AUTO");
-    if (board.balloon && auto_balloon && strcmp(auto_balloon, "0")) hv_balloon_auto_start(board.balloon, board.ram_size);
+    if (board.balloon && auto_balloon && strcmp(auto_balloon, "0")) hv_balloon_auto_start(board.balloon, board.ram_size, &m);
 #endif
     if (cpu0) pthread_create(&t, &attr, cpu0_thread, NULL);
     for (int i = 1; i < ncpus; i++) pthread_create(&t, &attr, secondary_thread, &cpus[i]);

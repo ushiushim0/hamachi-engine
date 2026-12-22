@@ -94,6 +94,7 @@ _Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live")
 typedef struct HvStats {
     uint64_t blocks, translations, block_flushes;
     uint64_t flush_smc, flush_ic, flush_full;  /* why translations were dropped */
+    uint64_t flush_shed;                       /* segments given up as the host was short of memory (hv_machine_shed) */
     uint64_t flush_segment, flush_keep, kept;  /* segments emptied (of the keep area), and keep blocks translated */
     uint64_t chained, ijc_fills, ijc_resets;
     uint64_t xchained;

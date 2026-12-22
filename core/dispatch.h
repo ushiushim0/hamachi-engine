@@ -28,6 +28,10 @@ int hv_machine_pause(HvMachine *m);
 void hv_machine_resume(HvMachine *m);
 /* Every CPU stopped: all translations out of memory (hv_machine_pause's machine runs on without them). */
 void hv_machine_drop_code(HvMachine *m);
+/* The host is short of memory: have the CPUs drop the segment filled longest ago and give its memory back. How many could
+   go (0: none was asked for, as no more than HV_SHED_KEEP full ones are left). Any thread. */
+#define HV_SHED_KEEP 2
+int hv_machine_shed(HvMachine *m);
 void hv_machine_reset_after_load(HvMachine *m);
 
 #endif

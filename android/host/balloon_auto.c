@@ -7,9 +7,15 @@
    macOS takes from its cache first; the pages it hands over are punched out of the RAM file and are the
    phone's again. With room to spare the guest is given them back, a step at a time.
 
+   Translated code goes first (hv_machine_shed). It is as large as the guest's hot memory (Fold7: 1.2 GB and as much again of
+   tables), and most of it ran once. MemAvailable does not show when it is time: a film stood still for a third of the time
+   with 0.9 to 1.2 GB "available" (2026-12-23), our own pages coming back out of zram at 50 MB/s. Those are this process's
+   major faults, which it may read: HV_SHED_FAULTS of them a second, two seconds in a row, and a segment goes (0: never).
+
    HV_BALLOON_LOW / HV_BALLOON_HIGH: the phone's MemAvailable (MB) under which the balloon grows and over
    which it shrinks. HV_BALLOON_KEEP: MB the guest keeps whatever happens. */
 #include "balloon_auto.h"
+#include "dispatch.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -21,6 +27,7 @@
 #define MB (1ull << 20)
 
 static HvVirtioBalloon *balloon;
+static HvMachine *machine;
 static uint64_t ram_bytes;
 static uint64_t trim_boost_bytes;
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -43,6 +50,19 @@ static uint64_t mem_available(void) {
         }
     fclose(f);
     return kb << 10;
+}
+
+/* This process's major faults so far: pages read back from zram or a file. */
+static uint64_t major_faults(void) {
+    char s[1024];
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    size_t n = fread(s, 1, sizeof s - 1, f);
+    fclose(f);
+    s[n] = 0;
+    const char *p = strrchr(s, ')'); /* the name may hold anything; the state is field 3, majflt 12 */
+    for (int i = 2; p && i < 12; i++) p = strchr(p + 1, ' ');
+    return p ? strtoull(p + 1, NULL, 10) : 0;
 }
 
 static uint64_t total_ram_bytes(void) {
@@ -80,11 +100,26 @@ static void *balloon_thread(void *arg) {
     const uint64_t keep = env_mb("HV_BALLOON_KEEP", dflt_keep), step = 128 * MB;
     const uint64_t most = ram_bytes > keep ? ram_bytes - keep : 0;
     uint64_t target = 0;
+    const char *sf = getenv("HV_SHED_FAULTS");
+    const uint64_t shed_at = sf && *sf ? strtoull(sf, NULL, 10) : 8000;
+    uint64_t faults = major_faults();
+    int slow = 0, rest = 0;
     fprintf(stderr, "hayate: balloon: automatic (grows under %llu MB free, shrinks over %llu MB; at most %llu MB)\n",
             (unsigned long long)(low / MB), (unsigned long long)(high / MB), (unsigned long long)(most / MB));
     for (;;) {
         struct timespec ts = {1, 0}; /* 1 s */
         nanosleep(&ts, NULL);
+        uint64_t f1 = major_faults(), df = f1 - faults;
+        faults = f1;
+        slow = df >= shed_at ? slow + 1 : 0;
+        if (rest > 0) rest--;
+        else if (shed_at && slow >= 2) {
+            int left = hv_machine_shed(machine);
+            if (left > 0) {
+                fprintf(stderr, "hayate: balloon: %llu pages read back in a second: the oldest of %d translated segments goes\n", (unsigned long long)df, left + HV_SHED_KEEP);
+                rest = 5;
+            }
+        }
         uint64_t avail = mem_available();
         if (!avail) continue;
         uint64_t actual = hv_virtio_balloon_actual(balloon);
@@ -121,6 +156,7 @@ void hv_balloon_auto_trim(int level) {
     if (level < 15 && avail && avail >= low + 256 * MB) return;
     uint64_t bump = level >= 15 ? 256 * MB : level >= 10 ? 128 * MB : 0;
     if (!bump) return;
+    hv_machine_shed(machine);
     pthread_mutex_lock(&mu);
     if (bump > trim_boost_bytes) trim_boost_bytes = bump;
     uint64_t target = hv_virtio_balloon_actual(balloon) + bump;
@@ -133,11 +169,12 @@ void hv_balloon_auto_trim(int level) {
     hv_virtio_balloon_set_target(balloon, target);
 }
 
-void hv_balloon_auto_start(HvVirtioBalloon *b, uint64_t guest_ram) {
+void hv_balloon_auto_start(HvVirtioBalloon *b, uint64_t guest_ram, HvMachine *m) {
     static int started;
     if (!b || started) return;
     started = 1;
     balloon = b;
+    machine = m;
     ram_bytes = guest_ram;
     pthread_t t;
     if (pthread_create(&t, NULL, balloon_thread, NULL) == 0) pthread_detach(t);
