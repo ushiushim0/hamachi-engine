@@ -198,3 +198,76 @@ Fold7, cold launches (all translations thrown away before each; Calculator + Tex
 5 % more cycles and 16 % more L1I misses. Only ~8 % of the blocks made ahead are reached (a lower bound). Default 4.
 Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
 wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
+
+## What the time goes to, and what did not help (2026-12-22)
+
+The measure since 12-22: `rb.sh`, two rounds of four apps from one kept desktop, seconds of each round; the same build gives 25.7 and 27.1 s (both rounds), so less than
+5 % is not to be seen in two runs.
+
+**Where the CPU waits** (Fold7, user cycles of the app while apps open): instructions a cycle 1.36; waiting for instructions 51 % of cycles (for memory 27 %, for the core itself,
+that is mispredictions and taken branches, 21 %), waiting for data or units 14 %, of it memory 2 %. One instruction in five is a branch; 1.2 % of them mispredict, 1 % of returns. Table walks for
+instructions are under way in 8.6 % of cycles, for data in 17 % (which hardly hurts: see the 2 %). The hottest 4,000 blocks are 8.8 guest instructions and
+34.5 host words long, 65 % end in a conditional branch, 41 % of their words are TLB checks. 60 % of the time in translated code is the shared region's, 38 % the kernel's, 2 % programs'.
+A quarter of it is in 323 blocks, half in 2,266, three quarters in 9,325: flat.
+
+| switch | two runs, s | |
+|---|---|---|
+| defaults | 25.7, 27.1 | 335-345 Gcyc |
+| HV_FALLTHRU=1 (a chained exit to the very next word is a NOP) | 27.8, 26.9 | no gain; 10-14 % of exits |
+| HV_SUPERBLOCKS=1 (a block goes on past a conditional branch) | 29.2, 27.8 | slower: L1I misses 6.3 -> 7.4 per 1,000 |
+| both | 27.7, 26.6 | no gain |
+| HV_ITOUCH (a block prefetches its own line as data) | no difference | |
+| a list of what ran, all translated before the guest runs | 29.6 | slower: the code in use lies among all that ever ran |
+| the same list, a miss makes what followed last time (HV_WARM) | 26.5-28.5 | half the misses, no time |
+
+**First launches with nothing translated** (`coldab.sh`: all translations thrown away before each launch, the switch in turn; three apps, two series of 18 launches, sum of the
+three means): HV_WARM=0 11.85 and 12.22 s, HV_WARM=48 12.51 and 11.91 s. No difference. A run of 12.1 s for the whole job seen once with the list was not repeated.
+
+**Starts** (`bb.sh`, throw-away disk, seconds until the login window): HV_WARM=0 16.6 and 14.2, HV_WARM=48 16.1 and 19.3. No gain here either, so the list is off by default, and then not written.
+The same runs show where a start's time goes: after the password all four CPUs stay busy for more than 90 s (368 CPU s, every run the same).
+
+**Who uses the CPUs in macOS meanwhile** (`psj.sh`: `ps` before and after each round): 28.5 CPU s in 27.6 s, WindowServer 5.6 of them, then tccd 1.4, BiomeAgent 1.4, runningboardd 1.1,
+launchd 1.1, WindowManager 1.0, MenuBarAgent 1.0 and twenty more below 1 s. (The four apps are not in this, as they are gone at the end.) No single one to hold back.
+
+**What the hot words are for** (`cls.py`, the 6,000 hottest blocks of the job, HV_MEMFAST on): 7.6 guest instructions become 27.3 host words: the work itself 10.5, TLB checks 10.3 (1.72 a block for
+2.47 accesses, 6 words each), address sums 2.2, branches 2.1, the CPU struct 1.7. A third of the accesses are SP-based. Shorter checks, thought through and not built:
+the tag as VA >> 14 (EOR with a shift) saves a word, but no longer sees an access that runs over the page's end, so only where the alignment is known (SP): 2 %. A table without tags, large enough
+that a wrong entry points outside RAM and the host's MMU does the comparing, needs 3 words, but a miss is then a signal, and there are 500 K refills a second; with a test for empty entries 4 %.
+
+**The block table was too small** (2026-12-22): 2^21 buckets for up to 8.4 million blocks, 3 to 5.2 blocks read a lookup, about 3.5 % of all samples. With 2^23: 1.4-1.6 a lookup; after a login
+the engine's library went from 26.0 to 22.3 % of the samples, hv_ijc_resolve from 5.6 to 3.9 % (one run each; seconds not compared yet).
+
+**The clock, again** (2026-12-22). While apps open the CPUs ran at 2.45 GHz on average in one run (258 Gcyc in 105 CPU s), at 2.8-3.1 in three from a cooler start, whose limits were 2.9-3.5 GHz on average; 1.6-2.2 GHz is the limit in the
+minutes after a login (skin 42), not while apps open. `clk.c` (n threads of mixed work, 30 s, the limit of the
+second half, cores 0-5 / 6-7): 1 thread 3.07 / 3.56 GHz, 2: 2.75 / 2.86, 3: 2.54 / 2.52, 4: 2.38 / 2.41. The app that opens waits for one thread; the other three guest CPUs take its power. After a login 685 CPU s
+in 195 s are spread over 403 kinds of process, none over 4 %. 
+**Resting macOS's background threads does not pay** (HV_CALM, built, measured, taken out again; 2026-12-22). A guest CPU in a thread of priority <= 20 rested 3 ms after each ms while another ran one of 31 or
+more (the thread is TPIDR_EL1, its five priority fields found by search: 0x1e4 in macOS 27.2). There is little to rest: counted at the 1 ms looks, the 100 s after a login are 58-87 % priority 31-46,
+2-19 % 47 and up, 1-21 % 20 and below, 7-16 % kernel; while apps open 5-8 % are 20 and below (looks are more frequent when a CPU wakes, so rough). The rests came to 0-6 % of one CPU, and macOS had used
+679 CPU s at 191 s after the start with them, 671 at 190 s without. What fills the CPUs after a login are ordinary daemons. With macOS's processes of priority <= 4 stopped altogether the job never ended.
+
+**Where this day's work stands** (the job, two rounds of four apps, 3 runs each, alternating, kept translations not used): the build of the morning 13.2 + 12.3 = 25.5 s, today's defaults 12.8 + 11.9 = 24.7 s,
+270 against 266 Gcyc: 3 %, within what equal runs differ by. Kept translations take another 12 % off the first round after a resume (measured before, below).
+
+## Translations kept with a suspended state (HV_CODE_KEEP, core/codekeep.c, 2026-12-22)
+
+A resumed Mac had nothing translated. Now `<state>.code` holds the code, the blocks, the chain slots and the pages' marks byte for byte, and a resume puts them back. For that every
+address translated code can hold is the same in each process: the code region, the tables, guest RAM, ROM, the configuration window and the clock's page are mapped at fixed places
+(codekeep.h, MAP_FIXED_NOREPLACE; if one is taken, all goes on as before and nothing is kept). Two traps, both found by a review and now in the tests:
+
+- **every** HvRam counts, also the 1 MB configuration window, whose heap address changed and made each resume refuse the file;
+- code made on a first start left out the counter's offset, as there was none. Resumed, the same code read a clock that was off by the time away. With fixed places the offset is always added.
+
+The file is tied to its state (hash of memory and devices), the build, the knobs and the translator's switches, and is refused otherwise. It is not made with less than 3 GB free, and goes with its
+state. To compare switches from one kept desktop, set HV_CODE_KEEP=0 on both sides: another knob refuses the file on one side only.
+
+What it gives (Fold7, the four apps, three runs each way in turn, seconds):
+
+| | round 1 (first launches after the resume) | round 2 |
+|---|---|---|
+| nothing kept | 14.6 14.7 13.9 (14.4) | 11.1 12.4 12.3 (11.9) |
+| put back | 11.5 13.1 13.2 (12.6) | 12.5 13.6 11.7 (12.6) |
+
+So first launches are as quick as later ones, 12 % less time, and no more than that: later ones gain nothing, with L1I misses at 8.4 per 1,000 instead of 6.5, as the code in use lies among all that
+ever ran. 2.4 million blocks, 889 MB in the file, 0.6-0.7 s of a resume of 3.0 s. The memory itself is now read once and checked on the way (HvVmapple.ram_blank): without the translations a resume
+takes 2.4 s instead of 2.9.
