@@ -32,6 +32,8 @@ void hv_machine_drop_code(HvMachine *m);
    go (0: none was asked for, as no more than HV_SHED_KEEP full ones are left). Any thread. */
 #define HV_SHED_KEEP 2
 int hv_machine_shed(HvMachine *m);
+/* Every CPU stopped: the segments filled longest ago go until `stay` full ones are left (less than 0: all stay). */
+void hv_code_drop_old(HvMachine *m, int stay);
 void hv_machine_reset_after_load(HvMachine *m);
 
 #endif

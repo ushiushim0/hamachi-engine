@@ -638,6 +638,16 @@ static void test_shed(void) { /* the program of test_segment_flushes, which is s
             printf("shed: %llu segments given up, %llu turns\n", (unsigned long long)g_m->stats.flush_shed, (unsigned long long)g_m->stats.flush_segment);
             check_eq("shed_some", g_m->stats.flush_shed > 0, 1);
         }
+        /* as a suspend does it: every CPU stopped, all but the newest go, and what is left still runs */
+        for (int stay = 2; stay >= 0; stay--) {
+            hv_code_drop_old(g_m, stay);
+            int full = 0;
+            for (uint32_t t = 0; t < g_m->nseg; t++) full += t != g_m->seg_cur && (g_m->seg_filled >> t & 1);
+            check_eq("drop_old_left", (uint64_t)(full <= stay), 1);
+            g_cpu0->pc = base_pa, g_cpu0->x[0] = 0, g_cpu0->el = (uint32_t)el;
+            check_eq("drop_old_rc", (uint64_t)hv_run(g_cpu0), HV_EXIT_HALT);
+            check_eq("drop_old_x0", g_cpu0->x[0], 64 * 32);
+        }
     }
 }
 

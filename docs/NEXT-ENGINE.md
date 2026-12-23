@@ -271,3 +271,34 @@ What it gives (Fold7, the four apps, three runs each way in turn, seconds):
 So first launches are as quick as later ones, 12 % less time, and no more than that: later ones gain nothing, with L1I misses at 8.4 per 1,000 instead of 6.5, as the code in use lies among all that
 ever ran. 2.4 million blocks, 889 MB in the file, 0.6-0.7 s of a resume of 3.0 s. The memory itself is now read once and checked on the way (HvVmapple.ram_blank): without the translations a resume
 takes 2.4 s instead of 2.9.
+
+## Films at 60 pictures a second (2026-12-22/23)
+
+**The decoder** (devices/virtio_vt.c, android/host/vt_android.c). macOS's own driver for a paravirtual video decoder is offered the device it looks for (PCI 106b:1a03), and the phone's
+MediaCodec decodes H.264 and HEVC behind it. Before, Safari decoded in translated code: a heavy 1080p60 film came at 53 pictures a second and went down with the clock, a light one froze now and then.
+Decoded pictures go into the guest's own surfaces; the reply that gives surfaces back has to be a message of its own, or the player stops after its pool is used up.
+
+**What stopped films after that was memory, not speed.** VM 6-7 GB of 11.4: guest 4, translated code and its tables 2.4 with the 1280 MB region, GPU 0.7-1.4. When our own pages come back out of zram at
+50 MB/s the picture stops for 0.2-1 s. MemAvailable says 0.9-1.2 GB all the while and PSI stays under 10 %; the process's **major faults** (/proc/self/stat, field 12) are the sign to go by. Two cures:
+
+- metal2vulkan made a 16.6 MB image for each of a player's 24-40 surfaces and never drew from it. It is made at the first use that needs it: GPU memory +35 MB at the film's start, not +430.
+- `hv_machine_shed`: with 8,000 major faults a second for two seconds, the segment filled longest ago goes, its memory at once, at most one in five seconds, down to two (HV_SHED_FAULTS).
+
+| 1080p60 in Safari, cold boot, film three minutes after the login | given to the compositor | on the screen, 5 s each |
+|---|---|---|
+| 1280 MB region, before | 10-40 /s after a while, stalls 10-25 % | |
+| HV_JIT_MB=640, before | 59.2 /s | 276 291 283 293 284 |
+| 1280 MB, late images and shedding | 60.0 /s, none dropped | 272 291 288 293 |
+
+The first 10 s or so, while Safari opens, are Safari's start and not the player's. Judge by SurfaceFlinger's timestats of the layer; `--latency` misses pictures.
+
+**Launches and the background** (`la.js`, seconds until the window is there: Calculator, TextEdit, System Settings, Activity Monitor)
+
+| | |
+|---|---|
+| 4-6 min after a start (guest load 85-500) | 4.4-6.3, 3.2-4.6, 7.3-9.5, 3.9-4.6 |
+| 12 min after (load 3-5) | 2.7, 2.3, 3.4-4.2, 2.8-3.2 |
+| resumed calm desktop, translations not kept, third round | 3.3, 2.3, 5.1, 3.0 |
+
+macOS works through its list for more than ten minutes after each start. Nothing in the engine gains as much as starting from a calm suspended desktop. Without effect: the Dock's and the windows'
+animations switched off. colorsyncd takes 6 % of a core all the time for a client that keeps asking about the display; not ours.

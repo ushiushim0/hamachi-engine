@@ -224,13 +224,13 @@ void hv_flush_segment(HvMachine *m) {
 /* The phone is short of memory (android/host/balloon_auto.c): the segment filled longest ago goes now, not when its turn
    comes, and its memory goes back: its code, its share of the tables and the end of the block table. What was still in
    use there is translated again, into the segment being filled. The others and the keep area stay. */
-static void shed_segment(HvMachine *m) {
+static int shed_segment(HvMachine *m, uint32_t stay) {
     uint32_t s = m->nseg, live = 0;
     for (uint32_t k = m->nseg - 1; k; k--) { /* the last found is the oldest */
         uint32_t t = (m->seg_cur + k) % m->nseg;
         if (m->seg_filled >> t & 1) s = t, live++;
     }
-    if (s == m->nseg || live <= HV_SHED_KEEP) return;
+    if (s == m->nseg || live <= stay) return 0;
     m->stats.block_flushes++;
     m->stats.flush_shed++;
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
@@ -249,6 +249,15 @@ static void shed_segment(HvMachine *m) {
     discard_slice(m->xnext, sizeof *m->xnext, sl, sh, pg);
     if (m->slot_target) discard_slice(m->slot_target, sizeof *m->slot_target, sl, sh, pg);
     if (m->cold_sites) discard_slice(m->cold_sites, sizeof(HvColdSite), (size_t)s * m->seg_csites, (size_t)(s + 1) * m->seg_csites, pg);
+    return 1;
+}
+
+void hv_code_drop_old(HvMachine *m, int stay) {
+    if (stay < 0) return;
+    while (__atomic_load_n(&m->list_reader, __ATOMIC_SEQ_CST)) usleep(200); /* hv_warm_save is reading the blocks */
+    pthread_mutex_lock(&m->tr_mu);
+    while (shed_segment(m, (uint32_t)stay)) {}
+    pthread_mutex_unlock(&m->tr_mu);
 }
 
 int hv_machine_shed(HvMachine *m) {
@@ -2010,7 +2019,7 @@ static void stop_the_world(HvCpu *cpu) {
         else {
             if (what & 2) hv_flush_segment(m);
             if (what & 4) hv_flush_keep_segment(m);
-            if (what & 8) shed_segment(m);
+            if (what & 8) shed_segment(m, HV_SHED_KEEP);
         }
         pthread_mutex_unlock(&m->tr_mu);
         pthread_mutex_lock(&m->stw_mu);

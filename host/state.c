@@ -1557,6 +1557,9 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
         struct statvfs vfs;
         int room = statvfs(slash ? dir : ".", &vfs) != 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize > (3ull << 30) + used * HV_STATE_PAGE;
         code_name(path, code_path, sizeof code_path);
+        /* The oldest code is from the start and the login: 230 MB a segment with its tables, to write now and to hold after the resume. */
+        const char *segs = getenv("HV_CODE_KEEP_SEGS");
+        hv_code_drop_old(b->m, segs && *segs ? atoi(segs) : 3);
         if (room) code = hv_code_save_begin(b->m, code_path);
         else unlink(code_path);
         hv_machine_drop_code(b->m);
