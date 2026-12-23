@@ -16,7 +16,7 @@ struct HvVtCodec {
     AMediaCodec *mc;
     pthread_t thread;
     int closing, failed;  /* atomic */
-    uint32_t prefix;      /* bytes of a NAL's length */
+    uint32_t prefix;      /* bytes of a NAL's length; 0: a frame goes in as it is */
     HvVtOutput out;
     void *ctx;
     int log;
@@ -217,15 +217,28 @@ static void *outputs(void *arg) {
     return NULL;
 }
 
+static const struct { uint32_t fourcc; const char *mime; } TYPES[] = {
+    {FCC('a', 'v', 'c', '1'), "video/avc"}, {FCC('h', 'v', 'c', '1'), "video/hevc"},
+    {FCC('v', 'p', '0', '9'), "video/x-vnd.on2.vp9"}, {FCC('a', 'v', '0', '1'), "video/av01"},
+};
+enum { NTYPES = sizeof TYPES / sizeof TYPES[0] };
+
+static int kind(uint32_t fourcc) {
+    for (int i = 0; i < NTYPES; i++)
+        if (TYPES[i].fourcc == fourcc) return i;
+    return -1;
+}
 static const char *mime(uint32_t fourcc) {
-    return fourcc == FCC('a', 'v', 'c', '1') ? "video/avc" : fourcc == FCC('h', 'v', 'c', '1') ? "video/hevc" : NULL;
+    int k = kind(fourcc);
+    return k < 0 ? NULL : TYPES[k].mime;
 }
 
 int hv_vt_codec_supported(uint32_t fourcc) {
-    static int known[2]; /* 1 no, 2 yes */
+    static int known[NTYPES]; /* 1 no, 2 yes */
     const char *type = mime(fourcc);
-    if (!type || getenv("HV_NO_VT")) return 0;
-    int k = fourcc == FCC('h', 'v', 'c', '1');
+    const char *no = getenv("HV_NO_VT"), name4[5] = {(char)(fourcc >> 24), (char)(fourcc >> 16), (char)(fourcc >> 8), (char)fourcc};
+    if (!type || (no && (*no != 'a' && *no != 'h' && *no != 'v' ? 1 : strstr(no, name4) != NULL))) return 0; /* 1: none; or some: "vp09 av01" */
+    int k = kind(fourcc);
     if (!known[k]) {
         AMediaCodec *mc = AMediaCodec_createDecoderByType(type);
         char *name = NULL;
@@ -253,9 +266,20 @@ static int add_nal(Csd *c, const uint8_t *nal, uint32_t n) {
     return 0;
 }
 
-/* The parameter sets of an avcC (first, second) or an hvcC (all in first). */
+/* What the decoder has to know before the first frame: the parameter sets of an avcC (first, second) or an hvcC (all in
+   first), an av1C as it is; VP9 says all of it in its frames. */
 static int parameter_sets(uint32_t fourcc, const uint8_t *p, uint32_t len, Csd *first, Csd *second, uint32_t *prefix, int *full) {
     uint32_t at;
+    if (fourcc == FCC('v', 'p', '0', '9')) {
+        *prefix = 0, *full = len > 6 && (p[6] & 1);
+        return 0;
+    }
+    if (fourcc == FCC('a', 'v', '0', '1')) {
+        *prefix = 0;
+        if (len < 4 || len > sizeof first->p) return -1;
+        memcpy(first->p, p, len), first->n = len;
+        return 0;
+    }
     if (fourcc == FCC('a', 'v', 'c', '1')) {
         if (len < 7) return -1;
         *prefix = (p[4] & 3) + 1u;
@@ -311,7 +335,7 @@ HvVtCodec *hv_vt_codec_open(uint32_t fourcc, const uint8_t *config, uint32_t len
         AMediaFormat_setInt32(f, "vendor.qti-ext-dec-low-latency.enable", 1);
         AMediaFormat_setInt32(f, "vendor.qti-ext-dec-picture-order.enable", 1);
     }
-    AMediaFormat_setBuffer(f, "csd-0", csd[0].p, csd[0].n);
+    if (csd[0].n) AMediaFormat_setBuffer(f, "csd-0", csd[0].p, csd[0].n);
     if (csd[1].n) AMediaFormat_setBuffer(f, "csd-1", csd[1].p, csd[1].n);
     media_status_t st = AMediaCodec_configure(c->mc, f, NULL, NULL, 0);
     if (st == AMEDIA_OK) st = AMediaCodec_start(c->mc);
@@ -345,7 +369,8 @@ int hv_vt_codec_decode(HvVtCodec *c, int64_t key, const uint8_t *data, uint32_t 
     if (i < 0) return -1;
     size_t room = 0, n = 0;
     uint8_t *to = AMediaCodec_getInputBuffer(c->mc, (size_t)i, &room);
-    for (uint32_t at = 0; to && at + c->prefix <= len;) {
+    if (!c->prefix && to && len && len <= room) memcpy(to, data, len), n = len;
+    for (uint32_t at = 0; c->prefix && to && at + c->prefix <= len;) {
         uint32_t size = 0;
         for (uint32_t k = 0; k < c->prefix; k++) size = size << 8 | data[at++];
         if (size > len - at || n + 4 + size > room) {

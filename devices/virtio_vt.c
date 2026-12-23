@@ -431,7 +431,7 @@ static void settle(Session *s, int64_t key, int ms) {
     pthread_mutex_unlock(&s->d->mu);
 }
 
-/* An ImageDescription's size and its avcC or hvcC. */
+/* An ImageDescription's size and the record of its codec: avcC, hvcC, vpcC or av1C. */
 static const uint8_t *description(const uint8_t *p, uint32_t len, uint32_t *fourcc, uint32_t *w, uint32_t *h, uint32_t *n) {
     if (!p || len < 86) return NULL;
     *fourcc = be32(p + 4);
@@ -439,7 +439,7 @@ static const uint8_t *description(const uint8_t *p, uint32_t len, uint32_t *four
     for (uint32_t at = 86; at + 8 <= len;) {
         uint32_t size = be32(p + at), type = be32(p + at + 4);
         if (size < 8 || size > len - at) break;
-        if (type == FCC('a', 'v', 'c', 'C') || type == FCC('h', 'v', 'c', 'C')) {
+        if (type == FCC('a', 'v', 'c', 'C') || type == FCC('h', 'v', 'c', 'C') || type == FCC('v', 'p', 'c', 'C') || type == FCC('a', 'v', '1', 'C')) {
             *n = size - 8;
             return p + at + 8;
         }
@@ -451,9 +451,11 @@ static const uint8_t *description(const uint8_t *p, uint32_t len, uint32_t *four
 static int can_take(const uint8_t *fds, uint32_t len) {
     uint32_t f, w, h, n;
     const uint8_t *c = description(fds, len, &f, &w, &h, &n);
-    /* 8 bits 4:2:0 only: the profile says so in the first bytes of an avcC (Baseline, Main, High). */
-    if (!c || n < 7 || !w || !h || w > 4096 || h > 4096) return 0;
-    if (f == FCC('a', 'v', 'c', '1')) return c[1] == 66 || c[1] == 77 || c[1] == 100;
+    /* 8 bits 4:2:0 only: the profile says so in the first bytes of an avcC (Baseline, Main, High), a vpcC and an av1C by themselves. */
+    if (!c || n < 4 || !w || !h || w > 4096 || h > 4096) return 0;
+    if (f == FCC('a', 'v', 'c', '1')) return n >= 7 && (c[1] == 66 || c[1] == 77 || c[1] == 100);
+    if (f == FCC('v', 'p', '0', '9')) return n >= 8 && c[0] == 1 && c[4] == 0 && c[6] >> 4 == 8 && (c[6] >> 1 & 7) <= 1;
+    if (f == FCC('a', 'v', '0', '1')) return c[0] == 0x81 && c[1] >> 5 == 0 && (c[2] & 0x7c) == 0x0c; /* Main, 8 bits, colour, both halved */
     return f == FCC('h', 'v', 'c', '1') && n > 22 && (c[1] & 0x1f) == 1;
 }
 
@@ -463,6 +465,7 @@ static void start_session(Session *s, const Msg *m) {
     const uint8_t *fds = param(m, FCC(',', 'f', 'd', 's'), &len), *c = fds ? description(fds, len, &f, &w, &h, &n) : NULL;
     if (!c || !can_take(fds, len)) {
         if (d->log) fprintf(stderr, "virtio-vt: cannot take this video (%u bytes of description, %ux%u)\n", fds ? len : 0, w, h);
+        for (uint32_t i = 0; d->log && fds && i < len && i < 512; i++) fprintf(stderr, i + 1 < len && i < 511 ? "%02x" : "%02x\n", fds[i]);
         answer_err(d, m, E_FORMAT);
         return;
     }
@@ -688,6 +691,9 @@ static void list_decoders(HvVirtioVt *d, const Msg *m) {
     static const struct { uint32_t fourcc; const char *id, *type, *name; } KINDS[] = {
         {FCC('a', 'v', 'c', '1'), "hamachi.videodecoder.h264", "avc1", "Hamachi H.264"},
         {FCC('h', 'v', 'c', '1'), "hamachi.videodecoder.hevc", "hvc1", "Hamachi HEVC"},
+        /* YouTube sends Safari VP9 also where the Mac has no decoder for it, and WebKit then decodes on the CPUs. */
+        {FCC('v', 'p', '0', '9'), "hamachi.videodecoder.vp9", "vp09", "Hamachi VP9"},
+        {FCC('a', 'v', '0', '1'), "hamachi.videodecoder.av1", "av01", "Hamachi AV1"},
     };
     for (size_t i = 0; i < sizeof KINDS / sizeof KINDS[0]; i++) {
         if (!hv_vt_codec_supported(KINDS[i].fourcc)) continue;

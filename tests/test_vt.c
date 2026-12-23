@@ -46,7 +46,7 @@ static int opened, closed, hold; /* hold: keep frames back until the next one */
 static int64_t held;
 static uint8_t luma[W * H], chroma[W * H / 2];
 
-int hv_vt_codec_supported(uint32_t f) { return f == FCC('a', 'v', 'c', '1'); }
+int hv_vt_codec_supported(uint32_t f) { return f == FCC('a', 'v', 'c', '1') || f == FCC('v', 'p', '0', '9') || f == FCC('a', 'v', '0', '1'); }
 HvVtCodec *hv_vt_codec_open(uint32_t f, const uint8_t *c, uint32_t n, uint32_t w, uint32_t h, HvVtOutput out, void *ctx) {
     (void)f, (void)c, (void)n, (void)w, (void)h;
     HvVtCodec *d = calloc(1, sizeof *d);
@@ -202,6 +202,16 @@ static void describe(uint32_t key, int profile) {
     put32(p + 86, 8 + sizeof avcc), put32(p + 90, FCC('a', 'v', 'c', 'C')), memcpy(p + 94, avcc, sizeof avcc);
     p[95] = (uint8_t)profile;
 }
+static void describe_as(uint32_t kind, uint32_t atom, const uint8_t *record, uint32_t len) {
+    uint8_t *p = box(FCC(',', 'f', 'd', 's'), "=fds", 86 + 8 + len);
+    memset(p, 0, 86), put32(p, 86 + 8 + len), put32(p + 4, kind);
+    p[32] = W >> 8, p[33] = W & 255, p[34] = H >> 8, p[35] = H & 255;
+    put32(p + 86, 8 + len), put32(p + 90, atom), memcpy(p + 94, record, len);
+}
+static uint64_t takes(uint32_t kind, uint32_t atom, const uint8_t *record, uint32_t len) {
+    begin(FCC('d', 'c', 'a', 'n'), ASK, 1, 8, 0), describe_as(kind, atom, record, len), send(), hear(FCC('d', 'c', 'a', 'n'), HOST_SAYS);
+    return (uint64_t)val(FCC(',', 'c', 'a', 'n'));
+}
 /* A frame; its first NAL's second byte is the shade the made-up decoder paints. pad: extra bytes, to be cut in two. */
 static void frame(uint8_t who, uint32_t id, uint32_t flags, uint8_t kind, uint8_t shade, uint32_t pad) {
     uint32_t n = 8 + 32 + 8 + 6 + pad;
@@ -297,16 +307,23 @@ int main(void) {
     if (list && n < sizeof text) memcpy(text, list, n);
     check("H.264 is listed", strstr(text, "<string>avc1</string>") != NULL, 1);
     check("HEVC is not (this decoder has none)", strstr(text, "hvc1") == NULL, 1);
+    check("VP9 and AV1 are", strstr(text, "<string>vp09</string>") && strstr(text, "<string>av01</string>") && strstr(text, "</array>"), 1);
     begin(FCC('e', 'n', 'c', 's'), ASK, 9, 101, 0), send(), hear(FCC('e', 'n', 'c', 's'), HOST_SAYS);
     check("no encoders", get(FCC(',', 'e', 'n', 'c'), &n) != NULL, 1);
 
     /* one decoder */
-    create(1, FCC('v', 'p', '0', '9')), check("a kind we lack is refused", val(ERR) != 0, 1);
+    create(1, FCC('a', 'p', '4', 'h')), check("a kind we lack is refused", val(ERR) != 0, 1);
     create(1, FCC('a', 'v', 'c', '1')), check("a decoder", val(ERR), 0);
     begin(FCC('d', 'c', 'a', 'n'), ASK, 1, 8, 0), describe(FCC(',', 'f', 'd', 's'), 100), send(), hear(FCC('d', 'c', 'a', 'n'), HOST_SAYS);
     check("takes High", val(FCC(',', 'c', 'a', 'n')), 1);
     begin(FCC('d', 'c', 'a', 'n'), ASK, 1, 8, 0), describe(FCC(',', 'f', 'd', 's'), 110), send(), hear(FCC('d', 'c', 'a', 'n'), HOST_SAYS);
     check("does not take 10 bits", val(FCC(',', 'c', 'a', 'n')), 0);
+    const uint32_t vp = FCC('v', 'p', '0', '9'), vpcc = FCC('v', 'p', 'c', 'C'), av = FCC('a', 'v', '0', '1'), av1c = FCC('a', 'v', '1', 'C');
+    uint8_t v[12] = {1, 0, 0, 0, 0, 41, 0x82, 1, 1, 1, 0, 0}, a1[8] = {0x81, 0x09, 0x0c, 0, 0x0a, 0x0b, 0, 0};
+    check("takes VP9", takes(vp, vpcc, v, 12), 1), v[6] = 0xa2, v[4] = 2, check("not in 10 bits", takes(vp, vpcc, v, 12), 0);
+    v[6] = 0x86, v[4] = 1, check("nor with whole chroma", takes(vp, vpcc, v, 12), 0), v[4] = 0, v[6] = 0x82, check("nor cut short", takes(vp, vpcc, v, 6), 0);
+    check("takes AV1", takes(av, av1c, a1, 8), 1), a1[2] = 0x4c, check("not in 10 bits", takes(av, av1c, a1, 8), 0), a1[2] = 0x1c, check("nor in grey", takes(av, av1c, a1, 8), 0);
+    a1[2] = 0x0c, check("nor without its record", takes(av, vpcc + 1, a1, 8), 0);
     frame(1, 1, 1, 0, 50, 0), hear(FCC('d', 'f', 'r', 'm'), HOST_SAYS), check("a frame before the start is an error", val(ERR) != 0, 1);
     begin(FCC('d', 's', 't', 'a'), ASK, 1, 9, 0), describe(FCC(',', 'f', 'd', 's'), 100), send();
     hear(FCC('D', 'p', 'b', 'a'), 0), check("says what buffers it wants", get(FCC(',', 'p', 'b', 'a'), &n) != NULL, 1);
