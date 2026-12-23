@@ -41,6 +41,6 @@ void hv_clock_clear_offset(void);
 void hv_clock_home(void); /* the machine whose page they are on goes: the offset and the clock move back */
 
 /* One TLBI on one CPU's own TLB and branch cache. */
-void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt);
+void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt, uint64_t pc);
 
 #endif

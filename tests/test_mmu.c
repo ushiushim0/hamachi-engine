@@ -1,5 +1,6 @@
 // Stage 1 walker: granules, block sizes, TTBR0/TTBR1, TBI, permissions and
 // fault codes, checked directly against hv_mmu_walk.
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -521,6 +522,26 @@ int main(void) {
             __atomic_store_n(&p4->tlb_live, 0, __ATOMIC_SEQ_CST);
         }
         hv_knob[HV_K_TLBIWAIT] = 0;
+    }
+
+    /* HV_SWITCH_FLUSH: xnu's TLBI VMALLE1 at a process switch is left out, known by where it is, not by where the CPU last left translated
+       code (cpu->pc: another place every time). */
+    {
+        const uint64_t at = 0xfffffe0009000100ull, other = 0xfffffe0009100000ull;
+        hv_tlb_flush(&cpu);
+        for (int c = 0; c < 22; c++) {
+            /* 0-15: right after the switch; 16, 17: 100 us after it, there and elsewhere; 18, 19: 2 ms, with 3 and 4; 20: 4, elsewhere; 21: off */
+            uint64_t ago = c < 16 ? 0 : c < 18 ? 2400 : 48000, pc = c == 17 || c == 20 ? other : at;
+            int want = c < 17 || c == 19;
+            hv_knob[HV_K_SWITCHFLUSH] = c == 21 ? 0 : c >= 19 ? 4 : 3;
+            cpu.pc = 0xfffffe0008000000ull + (uint64_t)c * 0x40;
+            cpu.ttbr0_changed_at = mach_absolute_time() - ago;
+            uint64_t before = m.stats.tlb_flushes;
+            hv_sysreg_sys(&cpu, 0xd508871fu, pc); /* tlbi vmalle1 */
+            checks++;
+            if ((m.stats.tlb_flushes == before) != want) printf("  FAIL switch flush %d: %s\n", c, want ? "done" : "left out"), failures++;
+        }
+        hv_knob[HV_K_SWITCHFLUSH] = 3;
     }
 
     printf("%d checks, %d failures\n", checks, failures);

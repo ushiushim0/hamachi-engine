@@ -306,7 +306,7 @@ void hv_cpu_process_requests(HvCpu *cpu) {
         cpu->m->stats.flush_why[7]++;
         hv_tlb_flush(cpu);
     } else {
-        for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt);
+        for (uint32_t i = 0; i < n; i++) hv_tlbi_apply(cpu, q[i].op1, q[i].crn, q[i].crm, q[i].op2, q[i].xt, 0);
     }
     if (flags & HV_REQ_IJC_RESET) {
         hv_ijc_reset(cpu, 0);

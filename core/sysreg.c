@@ -656,8 +656,9 @@ int hv_sysreg_msr(HvCpu *cpu, uint32_t insn, uint64_t pc) {
 }
 
 /* One TLBI, applied to one CPU's TLB and indirect-branch cache. */
-void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt) {
-    uint64_t pc = cpu->pc;
+/* pc: where the guest did it (0: another CPU's request). Not cpu->pc, which is where this CPU last left translated code: with that,
+   HV_SWITCH_FLUSH hardly ever knew xnu's switch path again (until 2026-12-23). */
+void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_t op2, uint64_t xt, uint64_t pc) {
     /* VAE1, VAAE1, VALE1, VAALE1 (and their IS/OS forms) name one page:
        Xt[43:0] is VA[55:12]. Everything else (all, by ASID, ranges) drops it all. */
     int by_va = crn == 8 && op1 == 0 && (crm == 1 || crm == 3 || crm == 7) && (op2 & 1);
@@ -815,7 +816,7 @@ int hv_sysreg_sys(HvCpu *cpu, uint32_t insn, uint64_t pc) {
            it to its own TLB, and this one waits until they have (a TLBI has
            finished for everyone once the DSB after it completes). */
         HvMachine *m = cpu->m;
-        hv_tlbi_apply(cpu, op1, crn, crm, op2, xt);
+        hv_tlbi_apply(cpu, op1, crn, crm, op2, xt, pc);
         int broadcast = (crm == 1 || crm == 2 || crm == 3 || crm == 5) && m && m->ncpus > 1;
         if (broadcast) {
             /* One page or a small range (the common cases): the others' TLB
