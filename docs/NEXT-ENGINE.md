@@ -65,6 +65,8 @@ How far to trust it (Fold7, 2026-12-23; scenes: apps opening, YouTube loading, a
   translations, most of the rarer system registers.
 - Six engines broken on purpose where scenes go (TLBI by page and by range, SPSR, DC ZVA, sign extension, writes to
   code pages): all six noticed. Three broken where they do not go were not: the engine's own tests are for those.
+- "First run" overstates translation: on a whole Mac that is about 3 % of the cycles while apps open (see "Making a
+  translation cheaper"). Judge by "again" unless the change is about starting something for the very first time.
 - A scene has about 350,000 blocks, a Mac after a login up to 8.4 million. What pays only with many of them (large
   tables) looks worse here.
 
@@ -244,7 +246,7 @@ Since 2026-12-23 it follows only a block's sole exit and its fall-through (HvAhe
 Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
 wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
 
-## Making a translation cheaper (2026-12-23, quick test only so far)
+## Making a translation cheaper (2026-12-23)
 
 Four scenes, Mcycles, against f4bb330: first runs 4543 -> 3895 (-14.3 %), again 1757 -> 1714 (-2.5 %), same results. In steps:
 
@@ -268,6 +270,24 @@ Four scenes, Mcycles, against f4bb330: first runs 4543 -> 3895 (-14.3 %), again 
   function changed since is simply built without. It is sparse: what scenes never reach is built as usual, not as cold.
 - Plain ThinLTO: +0.4 % / +1.3 %; with the profile -0.7 % more on first runs. Not worth it.
 - Do not run scenes while a Mac runs in the app: 600 MB each, and Android killed the Mac.
+
+**On a whole Mac it is worth 2-3 %, and nothing one can feel** (`lcyc.sh`: four apps opened from one kept desktop, nothing
+translated beforehand, 37.9 C, two runs each in the order 1 2 3 3 2 1; the same build twice differs by up to 4 %):
+
+| | first opening | Gcyc | second | Gcyc |
+|---|---|---|---|---|
+| before (f4bb330) | 16.4 s | 203.0 | 12.0 s | 161.5 |
+| all of the above | 16.1 s | 199.8 | 11.6 s | 157.0 |
+| the same, looking ahead along every exit | 16.3 s | 196.7 | 11.6 s | 157.5 |
+
+So the look-ahead rule neither helps nor harms there. It stays for the fewer blocks. An earlier four runs, seconds only: 16.1 -> 16.0
+and 12.2 -> 11.9 s. A minute of YouTube right after a resume: 50-57 /s, once 42, as before.
+
+**Why: translating is about 3 % of what the four CPUs do while apps open** (`lprof.sh`, samples of a first round): translated
+code 74.6 %, the engine 23.3 %. Of the engine's part about a third is indirect branches that miss their cache (hv_xjump_thunk,
+hv_ijc_fill, ijc_resolve, ijc_note_page, ijc_clear_page: 8 % of everything), a fifth the TLB (walks, shootdowns, process
+switches: 5 %), an eighth translation. And half of all cycles wait for instructions (raw-stall-frontend 50 %).
+**A scene's "first run" is mostly translation: weigh its gain by 3 % here, the "again" column says more about a real Mac.**
 
 ## What the time goes to, and what did not help (2026-12-22)
 
