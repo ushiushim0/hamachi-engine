@@ -23,6 +23,10 @@ PICFLAGS = $(if $(filter 1,$(PIC)),-fPIC,)
 MBEDTLS = third_party/mbedtls
 CFLAGS = -std=c11 -D_GNU_SOURCE -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -Iandroid/compat -I$(MBEDTLS)/include \
          -include android/compat/apple_ext.h $(PICFLAGS)
+# What ran how often in the quick test's scenes, for the compiler (android/quick.sh profile): the paths taken lie together,
+# which spares instruction TLB misses above all. Only counts by function name; a function changed since is built as without.
+PROFILE ?= $(wildcard android/engine.profdata)
+CFLAGS += $(if $(PROFILE),-fprofile-instr-use=$(PROFILE) -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date)
 ASFLAGS = -Wa,--noexecstack -I$(B)/gen $(PICFLAGS)
 # The test programs are written for Apple's assembler, whose default CPU is an M1
 # (PAC, LSE, DIT, ...). They also run natively here, so the CPU must have those too.
@@ -100,10 +104,10 @@ $(B)/gen/%.o: $(B)/gen/%.s
 
 # ---- C ----
 # mmu.c: no SIMD (hv_tlb_refill runs with the guest's SIMD registers live).
-$(B)/core/mmu.o: core/mmu.c core/*.h host/*.h
+$(B)/core/mmu.o: core/mmu.c core/*.h host/*.h $(PROFILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -mgeneral-regs-only -c $< -o $@
-$(B)/%.o: %.c core/*.h host/*.h devices/*.h android/compat/*.h
+$(B)/%.o: %.c core/*.h host/*.h devices/*.h android/compat/*.h $(PROFILE)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/host/net_slirp.o: host/net_slirp.c host/*.h core/*.h devices/*.h
@@ -188,7 +192,7 @@ $(B)/libfile_redirect_hook.so: $(ADRENO)/src/hook/file_redirect_hook.c $(B)/libh
 $(B)/libhayate_vk_shim.so: android/host/vk_shim_android.c $(B)/adrenotools/driver.o $(B)/adrenotools/bcenabler.o $(B)/adrenotools/android_linker_ns.o $(B)/adrenotools/elf_soname_patcher.o
 	$(CXX) -shared -fPIC $(ADRENO_LDFLAGS) -Wl,-soname,libhayate_vk_shim.so -I$(ADRENO)/include -x c $< -x none $(B)/adrenotools/driver.o $(B)/adrenotools/bcenabler.o $(B)/adrenotools/android_linker_ns.o $(B)/adrenotools/elf_soname_patcher.o -landroid -ldl -llog -o $@
 
-$(B)/test_classify: tests/test_classify.c $(B)/gen/classify_cases.o $(B)/core/classify.o
+$(B)/test_classify: tests/test_classify.c $(B)/gen/classify_cases.o $(B)/core/classify.o $(B)/core/operands.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@
 $(B)/test_jit_region: tests/test_jit_region.c $(B)/host/jit_region.o $(COMPAT)
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ -o $@

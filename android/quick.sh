@@ -7,6 +7,7 @@
 #   android/quick.sh [commit]               this tree against that commit (HEAD); "-": no comparison
 #   android/quick.sh cut <name> [n]         a new scene of the Mac suspended in the app right now, n exceptions at most
 #   android/quick.sh where <scene> [commit] the first exception at which the two engines part
+#   android/quick.sh profile                what ran how often in the scenes, for the compiler: android/engine.profdata
 #
 # TESTS=0 leaves the engine's tests out, SCENES="a b" names the scenes, ROUNDS=2 WARM=5 how often, CORE=40 the CPU
 # (taskset's mask), ENVN / ENVO switches for the new / the old engine ("HV_X=1 HV_Y=2"), OLD=<dir> a build to compare
@@ -28,9 +29,11 @@ old() { # <commit>: its engine, with this tree's scene tool, built once
     $PY hooks . $OLD || exit 1; build $OLD $B/scene
 }
 t0=$(date +%s)
+# A Mac running in the app: somebody is using it, and the two would take each other's CPU and memory (FORCE=1: all the same)
+[ -z "$FORCE" ] && [ -n "$("$ADB" shell pidof "$PKG:vm" | tr -d '\r')" ] && { echo "a Mac is running on the phone: not now"; exit 3; }
 
 if [ "$1" = cut ]; then
-    [ -n "$2" ] || { sed -n 7,10p "$0"; exit 2; }
+    [ -n "$2" ] || { sed -n 7,11p "$0"; exit 2; }
     build . $B/scene; "$ADB" push $B/scene $H/ > /dev/null 2>&1 || exit 1
     S=${STATE:-machines/Mac/suspended.state}; F="cd files && ./scene cut $S scene.out ${3:-60000} 2>&1"
     "$ADB" shell "mkdir -p $H/scenes; cat $H/scene | run-as $PKG sh -c 'cat > files/scene; chmod 700 files/scene'; run-as $PKG sh -c '$F'
@@ -41,6 +44,16 @@ if [ "$1" = where ]; then
     build . $B/scene; old "${3:-HEAD}"; "$ADB" push $B/scene $H/scene.new > /dev/null 2>&1 && "$ADB" push $OLD/$B/scene $H/scene.old > /dev/null 2>&1 || exit 1
     "$ADB" shell "cd $H; chmod 755 scene.*; for v in old new; do E='$ENVN'; [ \$v = old ] && E='$ENVO'; env \$E HV_SCENE_TRAIL=trail.\$v ./scene.\$v run scenes/$2 -n 0 -q; done; ./scene.new where trail.old trail.new; rm -f trail.*" | tr -d '\r'
     exit
+fi
+
+if [ "$1" = profile ]; then # after larger changes to the engine; the file goes with the change
+    LL=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin); P=build/profile; mkdir -p $P/raw; B=$P
+    build . PROFILE= CC="$(ls "$LL"/clang{,.exe} 2>/dev/null | head -1) --target=aarch64-linux-android31 -fprofile-instr-generate" $P/scene
+    "$ADB" push $P/scene $H/scene.prof > /dev/null 2>&1 || exit 1
+    "$ADB" shell "cd $H; chmod 755 scene.prof; rm -rf prof; mkdir prof; for s in ${SCENES:-\$(ls scenes)}; do LLVM_PROFILE_FILE=prof/\$s ./scene.prof run scenes/\$s -n 1 -q & done; wait" | tr -d '\r'
+    rm -f $P/raw/*; "$ADB" pull $H/prof/. $P/raw > /dev/null 2>&1; "$ADB" shell "rm -rf $H/prof $H/scene.prof"
+    "$LL"/llvm-profdata merge -sparse -o android/engine.profdata $P/raw/* || exit 1 # sparse: what the scenes never reach is built as usual, not as cold
+    ls -l android/engine.profdata; exit
 fi
 
 [ "${TESTS:-1}" = 0 ] && ALL=
