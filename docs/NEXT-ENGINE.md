@@ -99,6 +99,7 @@ cycles for the same guest work (`simpleperf stat`), and log `scaling_max_freq` b
 3. Audit of `HV_SWITCH_FLUSH=3`: its sampled check found an entry with no mapping left once in two
    runs here, and three times in a Pad 6 log (never an entry for another page). Probably a page being
    unmapped at that moment, whose TLBI is still to come; to be shown, since only a sample is checked.
+   `HV_SWITCH_FLUSH=4` while YouTube's page opens (2026-12-23, one run): whole drops 27-233 a second, as with 3, and no more pictures. 3 stays.
 
 ### 1. Finer speedups in translated code
 
@@ -197,7 +198,9 @@ Fold7, cold launches (all translations thrown away before each; Calculator + Tex
 0: 12.89 s, 2: 11.65, **4: 11.48 (-11 %)**, 8: 12.04, 16: 12.29. The usual job: 0: 43.2 s, 4: 43.0, 2: 44.9, 8: +2.5 % with
 5 % more cycles and 16 % more L1I misses. Only ~8 % of the blocks made ahead are reached (a lower bound). Default 4.
 While YouTube's page opens (2026-12-23, `fah.sh`, resumed desktop, first minute): with 4 / 1 / 0 the engine holds 6.0 / 5.2 / 4.75 million blocks at its end, so most of what is made ahead is wanted
-sooner or later and "reached" counts too few; the sums of the pictures shown differ less than two equal runs do (446, 444 with 4; 454 with 1; 422 with 0). No reason to change the 4.
+sooner or later and "reached" counts too few; the sums of the pictures shown differ less than two equal runs do (446, 444 with 4; 454 with 1; 422 with 0). No reason to change the 4 for speed.
+Memory is another matter: 1 instead of 4 is about 0.8 million blocks and 200 MB less after a minute. So android/host/balloon_auto.c goes down to 1 while the phone has less than HV_BALLOON_LOW + 600 MB
+available, and back over HV_BALLOON_HIGH; an HV_AHEAD given by hand stays.
 Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
 wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
 
@@ -307,6 +310,8 @@ the app went into zram. `smt.sh` (smaps before and after): four areas of 64 MB, 
 untouched zero pages, 16 tables of 4 MB a CPU of which macOS fills three; hv_machine_reset_after_load wrote zeros to all of them. Now only the tables ever filled are cleared (ijc_tables_used), and of the
 write hints only the CPUs' there are. Two runs since: app 190 MB smaller from the start, 217 and 223 MB in zram after a minute (272-400 before), the lowest five seconds after the page came up 31.6 and 46.5 /s
 (0.4, 13.6, 22, 26, 28.5 before).
+Three minutes of it, look-ahead by memory (see HV_AHEAD) in the same build: 53-56 /s from 31 s on, 58-59 from 83 s to the end at 1.2-1.45 GHz and 45 C, stall under 1.5 %, 212-316 MB in zram. The hole at
+135-166 s (40-47 /s, stall 10-20 %, 640-900 MB in zram; a cold boot, not a resume) did not come. "Handed over 0 MB" is right, by the way: macOS's balloon driver never reads what it is asked for.
 
 **Not the cause**: the guest's disk is read through the phone's page cache, so the same data could sit there twice. It does not: 51 MB of disk.img were cached during a film (`mincore`).
 

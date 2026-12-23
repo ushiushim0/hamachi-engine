@@ -104,6 +104,7 @@ static void *balloon_thread(void *arg) {
     const uint64_t shed_at = sf && *sf ? strtoull(sf, NULL, 10) : 8000;
     uint64_t faults = major_faults();
     int slow = 0, rest = 0;
+    const int ahead_set = getenv("HV_AHEAD") != NULL, ahead = hv_knob[HV_K_AHEAD];
     fprintf(stderr, "hayate: balloon: automatic (grows under %llu MB free, shrinks over %llu MB; at most %llu MB)\n",
             (unsigned long long)(low / MB), (unsigned long long)(high / MB), (unsigned long long)(most / MB));
     for (;;) {
@@ -122,6 +123,9 @@ static void *balloon_thread(void *arg) {
         }
         uint64_t avail = mem_available();
         if (!avail) continue;
+        /* Blocks made ahead are about a third of all; with 1 instead of 4 a film's first minute kept its pictures and 190 MB less. */
+        if (!ahead_set && avail < low + 600 * MB) hv_knob[HV_K_AHEAD] = 1;
+        else if (!ahead_set && avail > high) hv_knob[HV_K_AHEAD] = ahead;
         uint64_t actual = hv_virtio_balloon_actual(balloon);
         pthread_mutex_lock(&mu);
         uint64_t boost = trim_boost_bytes;
