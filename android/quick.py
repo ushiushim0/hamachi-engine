@@ -1,6 +1,7 @@
 # What android/quick.sh needs besides the shell.
 #   quick.py hooks <this tree> <older tree>   gives an engine from before them the scene tool and its hooks
-#   quick.py table <output>                   per scene the least cycles of all rounds; exit status 1: other results
+#   quick.py table <output>                   per scene the cycles at one clock, and how far to trust them; exit status 1: other results
+import math
 import re
 import sys
 
@@ -48,6 +49,28 @@ LINE = re.compile(r'(old|new) (\S+)\s+cold\s+([\d.]+) Mcycles\s+([\d.]+) ms\s+([
                   r'warm\s+([\d.]+) Mcycles\s+([\d.]+) ms\s+([\d.]+) Minsns \| (.*)')
 
 
+def fit(runs, k):
+    """The same work is more cycles at a higher clock (memory takes as long as ever): 6 % between 3.8 and 4.4 GHz. So
+    log(cycles) = scene and engine + b * log(clock), one b for all, and everything compared at a scene's mean clock.
+    {scene: {engine: (cycles, relative error)}}"""
+    points = [(s, w, math.log(r[k]), math.log(r[k] / r[k + 1])) for s in runs for w in runs[s] for r in runs[s][w]]
+    mean = {}
+    for s, w, c, f in points:
+        mean.setdefault((s, w), []).append((c, f))
+    mean = {q: (sum(c for c, _ in v) / len(v), sum(f for _, f in v) / len(v), len(v)) for q, v in mean.items()}
+    xx = sum((f - mean[s, w][1]) ** 2 for s, w, c, f in points)
+    b = sum((f - mean[s, w][1]) * (c - mean[s, w][0]) for s, w, c, f in points) / xx if xx > 1e-6 else 0
+    b = min(max(b, 0), 1)
+    left = len(points) - len(mean) - 1
+    var = sum((c - mean[s, w][0] - b * (f - mean[s, w][1])) ** 2 for s, w, c, f in points) / left if left > 0 else 0
+    out = {}
+    for (s, w), (c, f, n) in mean.items():
+        clocks = [x[3] for x in points if x[0] == s]
+        off = f - sum(clocks) / len(clocks)
+        out.setdefault(s, {})[w] = (math.exp(c - b * off), math.sqrt(var / n + (var * off * off / xx if xx > 1e-6 else 0)))
+    return out
+
+
 def table(path):
     runs, wrong = {}, set()
     for line in open(path, errors='replace'):
@@ -60,40 +83,34 @@ def table(path):
             print(line.rstrip()[:220])
             continue
         which, scene = g[1], g[2]
-        runs.setdefault(scene, {}).setdefault(which, []).append((float(g[3]), float(g[6]), float(g[8])))
         if 'same' not in g[9]:
             wrong.add('%s (%s engine)' % (scene, which))
+        if min(float(g[i]) for i in (3, 4, 6, 7)) > 0:
+            runs.setdefault(scene, {}).setdefault(which, []).append([float(g[i]) for i in (3, 4, 6, 7)])
     for s in [s for s in runs if 'new' not in runs[s]]:  # said below
         del runs[s]
     if not runs:
         print('results: ' + (', '.join(sorted(wrong)) or 'no scene ran'))
         return 1
     both = all('old' in r for r in runs.values())
-    total = {}
-
-    def change(a, b):
-        return '%8.1f -> %8.1f %+6.1f%%' % (a, b, (b / a - 1) * 100) if a and b else '%8.1f -> %8.1f' % (a, b)
-
-    def cell(values):  # per engine its figures of all rounds
-        low = {w: min(v) for w, v in values.items()}
-        for w in low:
-            total[w] = total.get(w, 0) + low[w]
-        if not both:
-            v = values['new']
-            return '%8.1f (spread %4.1f%%)' % (min(v), (max(v) / min(v) - 1) * 100 if min(v) else 0)
-        return change(low['old'], low['new'])
-
-    rows = []
-    sums = []
-    for k in (0, 1):
-        total = {}
-        rows.append([cell({w: [x[k] for x in v] for w, v in runs[s].items()}) for s in sorted(runs)])
-        sums.append(change(total['old'], total['new']) if both else '%8.1f' % total['new'])
-    print('%-14s %-28s   %-28s' % ('Mcycles', ' first run (translating)', ' again (translated)'))
-    for i, s in enumerate(sorted(runs)):
-        print('%-14s %-28s   %-28s' % (s, rows[0][i], rows[1][i]))
-    if len(runs) > 1:
-        print('%-14s %-28s   %-28s' % ('all', sums[0], sums[1]))
+    names, columns = sorted(runs), []
+    for k in (0, 2):
+        c, column, sums, errors = fit(runs, k), [], [], []
+        for s in names:
+            new, e = c[s]['new']
+            if both:
+                old, eo = c[s]['old']
+                sums.append(math.log(new / old))
+                errors.append(math.hypot(e, eo))
+                column.append('%7.0f -> %7.0f %+5.1f%% +-%.1f' % (old, new, (new / old - 1) * 100, errors[-1] * 100))
+            else:
+                column.append('%7.0f +-%.1f%%' % (new, e * 100))
+        if both and len(names) > 1:
+            column.append('%18s %+5.1f%% +-%.1f' % ('', (math.exp(sum(sums) / len(sums)) - 1) * 100, math.hypot(*errors) / len(sums) * 100))
+        columns.append(column)
+    print('%-14s %-34s   %-34s' % ('Mcycles', ' first run (translating)', ' again (translated)'))
+    for i, a in enumerate(columns[0]):
+        print('%-14s %-34s   %-34s' % (names[i] if i < len(names) else 'mean', a, columns[1][i]))
     print('results: ' + ('DIFFERENT in ' + ', '.join(sorted(wrong)) if wrong else 'all the same'))
     return 1 if wrong else 0
 

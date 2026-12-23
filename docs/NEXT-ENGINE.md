@@ -60,6 +60,7 @@ those parts, and to confirm a gain the quick test found.
 
 How far to trust it (Fold7, 2026-12-23; scenes: apps opening, YouTube loading, a film playing, the calm desktop):
 - The same engine twice: cycles within 1 %, instructions within 0.1 %. (A whole Mac: 2-3 %, 2.5 minutes a condition.)
+  Since then corrected for the clock (quick.py, fit) and printed with its standard error: 0.3-0.7 % on the mean of four scenes; ROUNDS=4 for less.
 - They reach 75 % of the lines of translate.c, 82 % of mmu.c, 76 % of memop.c (clang's coverage: build scene with
   `B=build/cov CC="<clang> -fprofile-instr-generate -fcoverage-mapping"`). Not reached: IC IVAU from a JIT, kept
   translations, most of the rarer system registers.
