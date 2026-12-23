@@ -18,8 +18,8 @@ ADB=${ADB:-$(ls "$ROOT"/../toolchain/platform-tools/adb* 2>/dev/null | grep -E '
 MAKE=$(ls "$NDK"/prebuilt/*/bin/make* | head -1); H=${H:-/data/local/tmp/hayate}; B=build/quick; PY="python -I $ROOT/android/quick.py"
 ALL="classify operands emulate jit mem mmu ahead memfast exc devices xhci vt state"
 build() { # <dir> <targets>
-    (cd "$1" && shift && "$MAKE" -j6 -f android/Makefile NDK="$NDK" MBEDTLS="$ROOT/third_party/mbedtls" B=$B "$@" > quick-build.log 2>&1) && return
-    grep -E "error|Error|No rule" "$1/quick-build.log" | head -20; echo "$1 does not build"; exit 1
+    (cd "$1" && shift && mkdir -p build && "$MAKE" -j6 -f android/Makefile NDK="$NDK" MBEDTLS="$ROOT/third_party/mbedtls" B=$B "$@" > build/quick-build.log 2>&1) && return
+    grep -E "error|Error|No rule" "$1/build/quick-build.log" | head -20; echo "$1 does not build"; exit 1
 }
 old() { # <commit>: its engine, with this tree's scene tool, built once
     [ -n "$OLD" ] && return

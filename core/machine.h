@@ -381,9 +381,11 @@ typedef struct HvMachine {
     uint64_t id;               /* unique per initialized HvMachine (thread-local chunk keying) */
 } HvMachine;
 
+/* A 16 KB page's blocks lie side by side in 32 KB of the table, from a place of the page's own: code runs on nearby, so
+   the next lookup mostly finds its bucket in the caches. */
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
-    uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;
-    return (uint32_t)(h ^ (h >> 29)) & (HV_BLOCK_HASH - 1);
+    uint64_t h = ((va >> 14) * 0xd6e8feb86659fd93ull ^ (pa >> 14) ^ (uint64_t)flags << 40) * 0x9e3779b97f4a7c15ull;
+    return ((uint32_t)(h >> 40) + (uint32_t)(pa >> 2 & 0xfff)) & (HV_BLOCK_HASH - 1);
 }
 
 /* Lock-free: blocks are only added (release store) until a flush, which stops every CPU. */
