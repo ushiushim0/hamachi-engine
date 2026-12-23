@@ -68,6 +68,10 @@ How far to trust it (Fold7, 2026-12-23; scenes: apps opening, YouTube loading, a
 - A scene has about 350,000 blocks, a Mac after a login up to 8.4 million. What pays only with many of them (large
   tables) looks worse here.
 
+Checked against a whole Mac once (b7d7656, a page's blocks together in the block table; old, new, new, old from one
+kept desktop, 37.9 °C at the start): quick said 9.7 % fewer cycles in first runs, 1 % after. The four apps' windows, summed:
+first opening 21.9 -> 19.5 s (Calculator 5.6 -> 4.6; System Settings 8.1, 8.5 -> 8.3, 6.4), second 18.5 -> 18.4 s.
+
 Scenes hold pages of macOS and of the test Mac's memory: they stay on the phone, never in git. They belong to one
 version of the saved structs: when those change, cut them anew.
 
