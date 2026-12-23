@@ -183,6 +183,22 @@ void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t 
     memcpy(start, src, bytes);
 }
 
+#if defined(__linux__) && defined(__aarch64__)
+static uint64_t cache_type(void) { /* CTR_EL0; bit 63: read */
+    static uint64_t cached_ctr;
+    uint64_t ctr = __atomic_load_n(&cached_ctr, __ATOMIC_RELAXED);
+    if (!ctr) {
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        ctr |= (1ull << 63);
+        __atomic_store_n(&cached_ctr, ctr, __ATOMIC_RELAXED);
+    }
+    return ctr;
+}
+int hv_jit_patch_free(void) { return (cache_type() >> 28 & 3) == 3; }
+#else
+int hv_jit_patch_free(void) { return 0; }
+#endif
+
 void hv_jit_finish_ranges(HvJitRegion *region, uint32_t *const *starts, const size_t *words, int count) {
 #if defined(__linux__) && defined(__aarch64__)
     (void)region;
@@ -194,13 +210,7 @@ void hv_jit_finish_ranges(HvJitRegion *region, uint32_t *const *starts, const si
         }
     }
     if (!any) return;
-    static uint64_t cached_ctr;
-    uint64_t ctr = __atomic_load_n(&cached_ctr, __ATOMIC_RELAXED);
-    if (!ctr) {
-        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
-        ctr |= (1ull << 63);
-        __atomic_store_n(&cached_ctr, ctr, __ATOMIC_RELAXED);
-    }
+    uint64_t ctr = cache_type();
     size_t iline = (size_t)4u << (ctr & 0xfu);         /* CTR_EL0.IminLine [3:0] */
     size_t dline = (size_t)4u << ((ctr >> 16) & 0xfu); /* CTR_EL0.DminLine [19:16] */
     int idc = (int)((ctr >> 28) & 1u);

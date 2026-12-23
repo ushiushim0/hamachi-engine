@@ -577,7 +577,7 @@ retry_lookup:
         uint32_t qh = 0, qt = 0;
         for (uint32_t k = 0; k < ahead_batch.nsites && qt < 256; k++) {
             const HvAheadSite *s = &ahead_batch.sites[k];
-            if (!s->same_page) continue;
+            if (!s->same_page || !s->likely) continue;
             uint64_t tkva = s->target;
             uint64_t tva = (uint64_t)((int64_t)tkva + slide);
             if ((tva & 3) || tva < safe_va_lo || tva >= safe_va_hi || tkva == kva ||
@@ -628,7 +628,7 @@ retry_lookup:
             nbatch++;
             for (uint32_t k = sites_before; k < ahead_batch.nsites && qt < 256; k++) {
                 const HvAheadSite *s = &ahead_batch.sites[k];
-                if (!s->same_page) continue;
+                if (!s->same_page || !s->likely) continue;
                 uint64_t nkva = s->target;
                 uint64_t nva = (uint64_t)((int64_t)nkva + slide);
                 if ((nva & 3) || nva < safe_va_lo || nva >= safe_va_hi ||
@@ -1884,7 +1884,7 @@ static uint32_t *chain_site(HvMachine *m, uint32_t idx, HvBlock *b, int *used_fa
     }
     uint32_t insn = hv_exit_word(off, site + 1);
     hv_jit_write(&m->jit, site, &insn, 4);
-    if (do_finish) hv_jit_finish_m(m, site, 1);
+    if (do_finish && !hv_jit_patch_free()) hv_jit_finish_m(m, site, 1);
     return site;
 }
 
@@ -1946,7 +1946,9 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
             wrote_cond = 1;
         }
     }
-    if (site && wrote_cond) {
+    if (hv_jit_patch_free()) {
+        /* seen soon enough: till then the exit comes back here */
+    } else if (site && wrote_cond) {
         uint32_t *starts[2] = {site, cond};
         size_t lens[2] = {1, 1};
         hv_jit_finish_ranges_m(m, starts, lens, 2);

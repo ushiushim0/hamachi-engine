@@ -102,6 +102,14 @@ HvInsnKind hv_classify(uint32_t insn) {
     return HV_INSN_UNDEFINED;
 }
 
+uint8_t hv_kind_top[2048];
+__attribute__((constructor)) static void kind_table(void) {
+    for (uint32_t t = 0; t < 2048; t++) hv_kind_top[t] = (uint8_t)hv_classify(t << 21);
+    hv_kind_top[0xd5000000u >> 21] = hv_kind_top[0xd5200000u >> 21] = HV_KIND_ASK; /* system */
+    hv_kind_top[0xdac10000u >> 21] = hv_kind_top[0x9ac03000u >> 21] = HV_KIND_ASK; /* PAC among data processing */
+    hv_kind_top[0xf8a00800u >> 21] = hv_kind_top[0xf8800000u >> 21] = HV_KIND_ASK; /* PRFM among loads */
+}
+
 const char *hv_insn_kind_name(HvInsnKind kind) {
     switch (kind) {
     case HV_INSN_COPY: return "copy";

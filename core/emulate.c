@@ -17,7 +17,7 @@ __attribute__((weak)) void hv_android_hwcaps(unsigned long *h1, unsigned long *h
 
 /* ---- What the host lacks ---- */
 
-static uint32_t missing = ~0u;
+uint32_t hv_host_lack = ~0u;
 
 static uint32_t lack_named(const char *s) {
     static const struct {
@@ -40,10 +40,8 @@ static uint32_t lack_named(const char *s) {
     return m;
 }
 
-uint32_t hv_host_missing(void) {
-    uint32_t m = __atomic_load_n(&missing, __ATOMIC_RELAXED);
-    if (m != ~0u) return m;
-    m = 0;
+uint32_t hv_host_lack_find(void) {
+    uint32_t m = 0;
 #if defined(__ANDROID__)
     unsigned long h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
     if (hv_android_hwcaps) hv_android_hwcaps(&h1, &h2);
@@ -62,7 +60,7 @@ uint32_t hv_host_missing(void) {
     if (!(h1 & 1ul << 26)) m |= HV_FEAT_LRCPC2;
 #endif
     m |= lack_named(getenv("HV_HOST_LACK"));
-    __atomic_store_n(&missing, m, __ATOMIC_RELAXED);
+    __atomic_store_n(&hv_host_lack, m, __ATOMIC_RELAXED);
     return m;
 }
 

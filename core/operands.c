@@ -85,3 +85,13 @@ uint32_t hv_gpr_fields(uint32_t insn) {
     if ((op0 & 0x7) == 0x7) return simd_fp(insn);
     return 0; /* hints: no registers */
 }
+
+uint8_t hv_fields_top[2048];
+__attribute__((constructor)) static void fields_table(void) {
+    for (uint32_t t = 0; t < 2048; t++) {
+        uint32_t insn = t << 21;
+        int ask = (insn & 0x5f000000) == 0x1e000000 || (insn & 0x9fe00000) == 0x0e000000 || /* FP to and from general registers, SIMD copy */
+                  (insn & 0x1fe00000) == 0x1a000000 || (insn & 0x1fe00000) == 0x1a400000;   /* RMIF, SETF; conditional compare */
+        hv_fields_top[t] = ask ? HV_FIELDS_ASK : (uint8_t)hv_gpr_fields(insn);
+    }
+}

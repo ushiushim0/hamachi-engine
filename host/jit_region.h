@@ -36,6 +36,10 @@ void hv_jit_region_discard(HvJitRegion *region, size_t word_off, size_t words);
 void hv_jit_write(HvJitRegion *region, uint32_t *start, const void *src, size_t bytes);
 void hv_jit_finish(HvJitRegion *region, uint32_t *start, size_t words);
 void hv_jit_finish_ranges(HvJitRegion *region, uint32_t *const *starts, const size_t *words, int count);
+/* After writing a branch over a branch (or NOP) in code that may be running, where both old and new are right to take: a CPU
+   whose caches keep themselves coherent (CTR_EL0.IDC, DIC) needs no wait, the new one is seen soon. What the new one leads
+   to must have been finished before. */
+int hv_jit_patch_free(void);
 
 /* Space for `words` instructions, or NULL when the region is full. */
 uint32_t *hv_jit_reserve(HvJitRegion *region, size_t words);

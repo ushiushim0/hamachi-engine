@@ -23,6 +23,14 @@ typedef enum {
 } HvInsnKind;
 
 HvInsnKind hv_classify(uint32_t insn);
+/* The same from a table: bits 31..21 settle all but a few groups (HV_KIND_ASK). No branches that depend on the instruction,
+   which a translator's come in no order a CPU could predict. */
+#define HV_KIND_ASK 0xff
+extern uint8_t hv_kind_top[2048];
+static inline HvInsnKind hv_kind(uint32_t insn) {
+    uint8_t k = hv_kind_top[insn >> 21];
+    return __builtin_expect(k != HV_KIND_ASK, 1) ? (HvInsnKind)k : hv_classify(insn);
+}
 const char *hv_insn_kind_name(HvInsnKind kind);
 
 #endif

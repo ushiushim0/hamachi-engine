@@ -77,7 +77,7 @@ $(B)/%.o: host/%.S | $(B)
 $(B)/%.o: devices/%.c devices/*.h core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o
+$(B)/test_classify: tests/test_classify.c tests/classify_cases.s $(B)/classify.o $(B)/operands.o
 	$(CC) $(CFLAGS) $^ -o $@
 $(B)/test_jit_region: tests/test_jit_region.c $(B)/jit_region.o
 	$(CC) $(CFLAGS) $^ -o $@

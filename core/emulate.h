@@ -23,7 +23,12 @@
 /* What this CPU lacks of the above, from AT_HWCAP. HV_HOST_LACK=all (or a
    list: "sha512,fcma", or a number) pretends it lacks more, to test the
    emulation on a CPU that has them. */
-uint32_t hv_host_missing(void);
+extern uint32_t hv_host_lack; /* ~0: not found out yet */
+uint32_t hv_host_lack_find(void);
+static inline uint32_t hv_host_missing(void) {
+    uint32_t m = __atomic_load_n(&hv_host_lack, __ATOMIC_RELAXED);
+    return __builtin_expect(m != ~0u, 1) ? m : hv_host_lack_find();
+}
 /* Which of the above a copied instruction needs; 0 for the rest. */
 uint32_t hv_emul_feature(uint32_t insn);
 /* Runs one such instruction on the guest's registers (x, nzcv, v) and the
