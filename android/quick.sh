@@ -29,8 +29,8 @@ old() { # <commit>: its engine, with this tree's scene tool, built once
     $PY hooks . $OLD || exit 1; build $OLD $B/scene
 }
 t0=$(date +%s)
-# A Mac running in the app: somebody is using it, and the two would take each other's CPU and memory (FORCE=1: all the same)
-[ -z "$FORCE" ] && [ -n "$("$ADB" shell pidof "$PKG:vm" | tr -d '\r')" ] && { echo "a Mac is running on the phone: not now"; exit 3; }
+# A Mac running in the app: a scene takes 600 MB, and Android has killed a Mac in use for that. No way round it.
+[ -n "$("$ADB" shell pidof "$PKG:vm" | tr -d '\r')" ] && { echo "a Mac is running on the phone: not now"; exit 3; }
 
 if [ "$1" = cut ]; then
     [ -n "$2" ] || { sed -n 7,11p "$0"; exit 2; }
@@ -50,7 +50,7 @@ if [ "$1" = profile ]; then # after larger changes to the engine; the file goes 
     LL=$(ls -d "$NDK"/toolchains/llvm/prebuilt/*/bin); P=build/profile; mkdir -p $P/raw; B=$P
     build . PROFILE= CC="$(ls "$LL"/clang{,.exe} 2>/dev/null | head -1) --target=aarch64-linux-android31 -fprofile-instr-generate" $P/scene
     "$ADB" push $P/scene $H/scene.prof > /dev/null 2>&1 || exit 1
-    "$ADB" shell "cd $H; chmod 755 scene.prof; rm -rf prof; mkdir prof; for s in ${SCENES:-\$(ls scenes)}; do LLVM_PROFILE_FILE=prof/\$s ./scene.prof run scenes/\$s -n 1 -q & done; wait" | tr -d '\r'
+    "$ADB" shell "cd $H; chmod 755 scene.prof; rm -rf prof; mkdir prof; for s in ${SCENES:-\$(ls scenes)}; do LLVM_PROFILE_FILE=prof/\$s ./scene.prof run scenes/\$s -n 1 -q; done" | tr -d '\r'
     rm -f $P/raw/*; "$ADB" pull $H/prof/. $P/raw > /dev/null 2>&1; "$ADB" shell "rm -rf $H/prof $H/scene.prof"
     "$LL"/llvm-profdata merge -sparse -o android/engine.profdata $P/raw/* || exit 1 # sparse: what the scenes never reach is built as usual, not as cold
     ls -l android/engine.profdata; exit
