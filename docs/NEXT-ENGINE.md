@@ -278,6 +278,18 @@ takes 2.4 s instead of 2.9.
 MediaCodec decodes H.264 and HEVC behind it. Before, Safari decoded in translated code: a heavy 1080p60 film came at 53 pictures a second and went down with the clock, a light one froze now and then.
 Decoded pictures go into the guest's own surfaces; the reply that gives surfaces back has to be a message of its own, or the player stops after its pool is used up.
 
+**YouTube sends Safari VP9**, not H.264, and macOS decoded that on the guest's CPUs: all four full, WebKit processes at 96 % and 75 %. Since 2026-12-23 the device offers VP9 and AV1 too (8 bits 4:2:0,
+c2.qti decoders); 1,962 VP9 frames, none dropped, for what the H.264 film takes. macOS asks for the decoders' limits (`dcap`) before it tells a page what it can play; unanswered, Safari said no to HEVC and
+AV1. An av1C without its sequence header (ffmpeg writes one into a fragmented file made in one go) is refused, as it should be.
+
+**Who works during a film** (guest `top`, % of one core, phone at 40-42 C): WindowServer 59-62, WebKit's GPU process 47, colorsync 10-14, kernel_task 9-11, the page's process 3-4; 57 % idle. On the host 0.4-0.6
+of a core for each vCPU, display 0.13, GPU 0.12. A page that asks for a callback for every frame costs twice that; YouTube's does not. `spindump` (as root, 5 ms) shows both big ones spread thin over the
+real work of a frame, with no place of ours that stands out. During it macOS's own page compressor took 0.6 of a core: the guest's 4 GB are full.
+
+**The limit is heat.** Resumed at 38 C skin, the Fold7 is at 42 C and down to 1.36 GHz on all eight cores within half a minute of four busy vCPUs; at two busy cores it settles at 1.7-2.0 GHz. Judge a film
+only from a cool phone, and note the limits next to the pictures (`lf2.sh` in the scratchpad records on the phone itself). `sched_setattr` with a utilization clamp is refused to apps on this phone
+(EPERM), so a thread cannot ask for a lower clock.
+
 **What stopped films after that was memory, not speed.** VM 6-7 GB of 11.4: guest 4, translated code and its tables 2.4 with the 1280 MB region, GPU 0.7-1.4. When our own pages come back out of zram at
 50 MB/s the picture stops for 0.2-1 s. MemAvailable says 0.9-1.2 GB all the while and PSI stays under 10 %; the process's **major faults** (/proc/self/stat, field 12) are the sign to go by. Two cures:
 
@@ -301,4 +313,6 @@ The first 10 s or so, while Safari opens, are Safari's start and not the player'
 | resumed calm desktop, translations not kept, third round | 3.3, 2.3, 5.1, 3.0 |
 
 macOS works through its list for more than ten minutes after each start. Nothing in the engine gains as much as starting from a calm suspended desktop. Without effect: the Dock's and the windows'
-animations switched off. colorsyncd takes 6 % of a core all the time for a client that keeps asking about the display; not ours.
+animations switched off. colorsync's steady 6-14 % of a core was ours after all: every start before the fixed display UUID (pvg_lite.c) left
+a record in the guest's `/Library/Caches/ColorSync/com.apple.colorsync.devices`, 130 of them on the test Mac, and WindowServer asks for the display's profile every two or three seconds. With that cache
+deleted (as root; macOS makes it again at once: 65,871 -> 808 bytes) it takes 0.1 %. Macs made with the releases up to 0.1.5.3 have such a cache; new ones do not.
