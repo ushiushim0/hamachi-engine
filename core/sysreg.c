@@ -260,7 +260,11 @@ uint64_t hv_vclock_to_host(uint64_t guest_target, uint64_t guest_now) {
     return d > UINT64_MAX - now_h ? UINT64_MAX : now_h + d;
 }
 
+/* tests (scene.c): the guest's counter goes on by this much at every read, whatever the time is. */
+uint64_t hv_counter_step, hv_counter_value;
+
 static uint64_t counter(void) {
+    if (hv_counter_step) return hv_counter_value += hv_counter_step;
     if (!hv_knob[HV_K_VCLOCK]) {
         uint64_t h = mach_absolute_time(); /* 24 MHz on Apple silicon */
         return __atomic_load_n(&hv_counter_has_offset, __ATOMIC_ACQUIRE)

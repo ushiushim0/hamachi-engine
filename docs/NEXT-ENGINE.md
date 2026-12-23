@@ -38,6 +38,38 @@ What differs between the two releases (for the record):
   on 10 GB phones, balloon automatic, ADPF hints only lasting GPU threads (shader threads no
   longer hinted).
 
+## Quick and full
+
+**Quick** (`android/quick.sh`, about a minute, no Mac started): the engine's own tests, then short pieces of a real
+macOS run ("scenes", tests/scene.c) with this tree's engine and an older one in turn. It says whether both went through
+the same registers at every exception and left the same memory, and how many cycles each took. For every change to
+translated code, the TLB, exceptions or system registers, before anything else:
+
+    android/quick.sh                  this tree against the last commit
+    android/quick.sh 7410357          against another one
+    android/quick.sh where web        the first exception at which the two part
+    android/quick.sh cut name         a new scene, of the Mac suspended in the app right now
+
+A scene is the CPUs' registers, the interrupt controller and the guest pages that get touched from there on (at most
+20000, 312 MB). One thread runs the CPUs in turn (until WFI or WFE, or 300 exceptions); the counter moves only when it
+is read and jumps to the next timer when all sleep. So it does the same every time, and nobody waits.
+
+**Full** (a whole Mac on the phone, as below): what scenes cannot show. CPUs at the same time (locks, shootdowns), GPU,
+video decoder, disk and network, memory pressure, heat, and what it feels like. Before a build goes out, for changes in
+those parts, and to confirm a gain the quick test found.
+
+How far to trust it (Fold7, 2026-12-23; scenes: apps opening, YouTube loading, a film playing, the calm desktop):
+- The same engine twice: cycles within 1 %, instructions within 0.1 %. (A whole Mac: 2-3 %, 2.5 minutes a condition.)
+- They reach 75 % of the lines of translate.c, 82 % of mmu.c, 76 % of memop.c; `build/cov` with clang's coverage shows
+  which. Not reached: IC IVAU from a JIT, kept translations, most of the rarer system registers.
+- Six engines broken on purpose where scenes go (TLBI by page and by range, SPSR, DC ZVA, sign extension, writes to
+  code pages): all six noticed. Three broken where they do not go were not: the engine's own tests are for those.
+- A scene has about 350,000 blocks, a Mac after a login up to 8.4 million. What pays only with many of them (large
+  tables) looks worse here.
+
+Scenes hold pages of macOS and of the test Mac's memory: they stay on the phone, never in git. They belong to one
+version of the saved structs: when those change, cut them anew.
+
 ## Measuring (do this for every change)
 
 - Boot the Fold7's Mac with `HV_DISK_OVERLAY=1`; time to `requested by: loginwindow` in
@@ -99,7 +131,9 @@ cycles for the same guest work (`simpleperf stat`), and log `scaling_max_freq` b
 3. Audit of `HV_SWITCH_FLUSH=3`: its sampled check found an entry with no mapping left once in two
    runs here, and three times in a Pad 6 log (never an entry for another page). Probably a page being
    unmapped at that moment, whose TLBI is still to come; to be shown, since only a sample is checked.
-   `HV_SWITCH_FLUSH=4` while YouTube's page opens (2026-12-23, one run): whole drops 27-233 a second, as with 3, and no more pictures. 3 stays.
+   Until 2026-12-23 the rule hardly ever applied: it looked at `cpu->pc`, not at the TLBI's own address (27-233 whole
+   drops a second while YouTube's page opens). With that fixed, two runs each: 0-4 a second with 3 (once 24, once 37),
+   0 with 4; pictures a second the same. 3 stays.
 
 ### 1. Finer speedups in translated code
 

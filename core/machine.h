@@ -295,6 +295,7 @@ typedef struct HvMachine {
 
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
+    void (*exc_hook)(HvCpu *cpu);  /* tests (scene.c): called after every exception is taken */
     uint64_t stop_pc2;   /* debugging: a second such place */
     uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
     uint32_t code_seq;   /* blocks published so far (HvBlock.seq; HvCpu.isb_seq) */

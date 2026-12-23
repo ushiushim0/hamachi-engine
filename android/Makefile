@@ -213,6 +213,9 @@ $(B)/test_devices: tests/test_devices.c $(B)/gen/devices_programs.o $(B)/gen/har
 	$(CC) $(CFLAGS) -Itests $(LDFLAGS) $^ $(LIBS) -o $@
 $(B)/test_state: tests/test_state.c $(ENGINE) $(filter-out $(B)/android/host/debug.o,$(DEV)) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
 	$(CC) $(CFLAGS) $(LDFLAGS) $^ $(LIBS) -o $@
+# Pieces of a real macOS run, replayed in seconds (it includes host/state.c).
+$(B)/scene: tests/scene.c host/state.c $(ENGINE) $(filter-out $(B)/android/host/debug.o $(B)/host/state.o,$(DEV)) $(B)/android/host/pvg_stub.o $(B)/android/host/net_stub.o
+	$(CC) $(CFLAGS) $(LDFLAGS) $(filter-out host/state.c,$^) $(LIBS) -o $@
 $(B)/test_xhci: tests/test_xhci.c devices/xhci.c $(COMPAT)
 	$(CC) $(CFLAGS) $(LDFLAGS) tests/test_xhci.c $(COMPAT) $(LIBS) -o $@
 # Its own decoder instead of the phone's.

@@ -1805,7 +1805,7 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
 #else
     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
 #endif
-    if (type == 0) return 0; /* the kernel's own path: leave it to the helper */
+    if (type == 0 || hv_counter_step) return 0; /* the kernel's own path: leave it to the helper */
     int rt = insn & 0x1f;
     if (rt == 31) return 1;
     int el0 = !(e->flags & HV_BLOCK_EL1);
@@ -2307,7 +2307,7 @@ static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
         return 0;
     }
     case HV_INSN_WAIT:
-        if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1) put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET */
+        if (((insn >> 5) & 7) == 3 || ((insn >> 12) & 0xf) == 1 || hv_counter_step) put_helper(e, pc, insn, HV_OP_WFI); /* WFI, WFIT, WFET; in scene.c WFE too: the next CPU's turn */
         else { /* WFE: waiting for another CPU; the helper waits for the monitored word, then the block goes on */
             put_helper(e, pc, insn, HV_OP_WFE);
             if (e->no_ijc) put_exit(e, pc + 4);

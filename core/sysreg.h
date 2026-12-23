@@ -28,6 +28,7 @@ void hv_vclock_init(void);
 void hv_vclock_tick(struct HvMachine *m);
 uint64_t hv_vclock_to_host(uint64_t guest_target, uint64_t guest_now);
 
+extern uint64_t hv_counter_step, hv_counter_value; /* tests: a counter that only reading it moves (0: off) */
 /* The guest's counter (CNTPCT): host mach_absolute_time, which runs at 24 MHz. */
 extern uint64_t *hv_counter_offset_at; /* likewise */
 #define hv_counter_offset (*hv_counter_offset_at)

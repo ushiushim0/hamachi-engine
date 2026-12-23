@@ -70,6 +70,7 @@ void hv_take_exception(HvCpu *cpu, int type, uint32_t esr, uint64_t far, int set
     cpu->excl_addr = ~0ull;
     cpu->pc = (cpu->vbar_el1 & ~0x7ffull) + offset + (uint64_t)type * 0x80;
     cpu->exit_reason = HV_EXIT_EXCEPTION;
+    if (__builtin_expect(cpu->m->exc_hook != NULL, 0)) cpu->m->exc_hook(cpu);
 }
 
 void hv_raise_sync(HvCpu *cpu, uint32_t ec, uint32_t iss, uint64_t far, uint64_t pc) {
