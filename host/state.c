@@ -805,6 +805,7 @@ static int build_sections(HvVmapple *b, HvStateBuf *out) {
     if (b->root_blk) SAVE_SEC("virtio_blk_root", hv_virtio_blk_save(b->root_blk, &tmp));
     if (b->net) SAVE_SEC("virtio_net", hv_virtio_net_save(b->net, &tmp));
     if (b->snd) SAVE_SEC("virtio_snd", hv_virtio_snd_save(b->snd, &tmp));
+    if (b->snd_in) SAVE_SEC("virtio_snd_in", hv_virtio_snd_save(b->snd_in, &tmp));
     if (b->keyboard) SAVE_SEC("virtio_kbd", hv_virtio_input_save(b->keyboard, &tmp));
     if (b->mouse) SAVE_SEC("virtio_mouse", hv_virtio_input_save(b->mouse, &tmp));
     if (b->balloon) SAVE_SEC("virtio_balloon", hv_virtio_balloon_save(b->balloon, &tmp));
@@ -859,6 +860,7 @@ static int load_sec_aux_blk(HvVmapple *b, HvStateReader *r, int dry) { return b-
 static int load_sec_root_blk(HvVmapple *b, HvStateReader *r, int dry) { return b->root_blk ? hv_virtio_blk_load(b->root_blk, r, dry) : -1; }
 static int load_sec_net(HvVmapple *b, HvStateReader *r, int dry) { return b->net ? hv_virtio_net_load(b->net, r, dry) : -1; }
 static int load_sec_snd(HvVmapple *b, HvStateReader *r, int dry) { return b->snd ? hv_virtio_snd_load(b->snd, r, dry) : -1; }
+static int load_sec_snd_in(HvVmapple *b, HvStateReader *r, int dry) { return b->snd_in ? hv_virtio_snd_load(b->snd_in, r, dry) : -1; }
 static int load_sec_kbd(HvVmapple *b, HvStateReader *r, int dry) { return b->keyboard ? hv_virtio_input_load(b->keyboard, r, dry) : -1; }
 static int load_sec_mouse(HvVmapple *b, HvStateReader *r, int dry) { return b->mouse ? hv_virtio_input_load(b->mouse, r, dry) : -1; }
 static int load_sec_balloon(HvVmapple *b, HvStateReader *r, int dry) { return b->balloon ? hv_virtio_balloon_load(b->balloon, r, dry) : -1; }
@@ -907,6 +909,7 @@ static int parse_and_process_sections(HvVmapple *b, const uint8_t *data, size_t 
         {"virtio_blk_root", b->root_blk != NULL, 0, load_sec_root_blk},
         {"virtio_net",      b->net != NULL,      0, load_sec_net},
         {"virtio_snd",      b->snd != NULL,      0, load_sec_snd},
+        {"virtio_snd_in",   0,                   0, load_sec_snd_in}, /* older states: one device was both */
         {"virtio_kbd",      b->keyboard != NULL, 0, load_sec_kbd},
         {"virtio_mouse",    b->mouse != NULL,    0, load_sec_mouse},
         {"virtio_balloon",  b->balloon != NULL,  0, load_sec_balloon},
@@ -1370,6 +1373,7 @@ static void quiesce_machine(HvVmapple *b) {
     hv_virtio_blk_quiesce(b->aux_blk);
     hv_net_quiesce();
     hv_virtio_snd_quiesce(b->snd);
+    hv_virtio_snd_quiesce(b->snd_in);
     hv_virtio_vt_quiesce(b->vt);
     hv_dev_lock(b->m);
     hv_pl031_tick(b->rtc);
@@ -1389,6 +1393,7 @@ static void quiesce_machine(HvVmapple *b) {
 
 static void resume_machine(HvVmapple *b) {
     hv_virtio_snd_resume(b->snd);
+    hv_virtio_snd_resume(b->snd_in);
     hv_net_resume();
     hv_machine_resume(b->m);
 }
@@ -1833,6 +1838,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
 
     /* Pass 2: restore RAM chunks and keep zero/ballooned gaps as holes. */
     hv_virtio_snd_quiesce(b->snd);
+    hv_virtio_snd_quiesce(b->snd_in);
     if (!b->ram_blank && run_ram_workers(&ctx, NULL, 3) != 0) goto out;
     b->ram_blank = 0;
     uint64_t t2 = now_ms();
@@ -1856,6 +1862,7 @@ int hv_state_load(HvVmapple *b, const char *path) {
     hv_virtio_net_post_load(b->net);
     hv_net_reset();
     hv_virtio_snd_resume(b->snd);
+    hv_virtio_snd_resume(b->snd_in);
 
     close(fd);
     fd = -1;

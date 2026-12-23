@@ -19,7 +19,8 @@ typedef struct {
     int in_running;
 } AndroidAudio;
 
-static AndroidAudio g_audio = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static AndroidAudio g_audio[2] = {{.lock = PTHREAD_MUTEX_INITIALIZER}, {.lock = PTHREAD_MUTEX_INITIALIZER}}; /* one for each sound device */
+static _Atomic int mic_wanted;
 
 static void out_error_cb(AAudioStream *stream, void *user, aaudio_result_t err);
 static void in_error_cb(AAudioStream *stream, void *user, aaudio_result_t err);
@@ -284,6 +285,7 @@ static void out_stop(void *opaque) {
 
 static int in_start(void *opaque, unsigned channels, unsigned format, unsigned rate_hz) {
     AndroidAudio *a = opaque;
+    mic_wanted = 1;
     pthread_mutex_lock(&a->lock);
     if (a->in_stream && (channels != a->in_ch || format != a->in_fmt || rate_hz != a->in_rate)) {
         AAudioStream_requestStop(a->in_stream);
@@ -328,6 +330,14 @@ static void in_stop(void *opaque) {
 }
 
 void hv_audio_attach(HvVirtioSnd *d) {
-    g_audio.snd = d;
-    d->backend = (HvVirtioSndBackend){out_start, out_stop, &g_audio, in_start, in_stop};
+    AndroidAudio *a = &g_audio[g_audio[0].snd && g_audio[0].snd != d];
+    a->snd = d;
+    d->backend = (HvVirtioSndBackend){out_start, out_stop, a, in_start, in_stop};
+}
+
+int hv_audio_mic_wanted(void) { return mic_wanted; }
+
+void hv_audio_mic_allowed(void) {
+    for (int i = 0; i < 2; i++)
+        if (g_audio[i].snd) g_audio[i].snd->rx_retry = 1;
 }

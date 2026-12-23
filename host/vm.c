@@ -304,6 +304,7 @@ int hv_vm_create(const HvVmConfig *c, char *err, size_t errlen) {
         else net_on = 1;
     }
     if (board.snd && !c->no_sound) hv_audio_attach(board.snd);
+    if (board.snd_in && !c->no_sound) hv_audio_attach(board.snd_in);
     board.poll = board_poll;
     if (board.vusb && getenv("HV_VUSB_PROBE")) hv_usb_probe_start(board.vusb);
     // The setter and publication share this lock: an older preboot target can

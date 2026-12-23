@@ -19,6 +19,7 @@
 #include <android/native_window_jni.h>
 
 #include "android_host.h"
+#include "audio_mac.h"
 #include "emulate.h"
 #include "install.h"
 #include "pl061.h"
@@ -748,6 +749,16 @@ JNIEXPORT jstring JNICALL Java_dev_hayate_android_Native_gpuInfo(JNIEnv *env, jc
 JNIEXPORT void JNICALL Java_dev_hayate_android_Native_trimMemory(JNIEnv *env, jclass cls, jint level) {
     (void)env, (void)cls;
     hv_balloon_auto_trim((int)level);
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_hayate_android_Native_micWanted(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    return hv_audio_mic_wanted() != 0;
+}
+
+JNIEXPORT void JNICALL Java_dev_hayate_android_Native_micAllowed(JNIEnv *env, jclass cls) {
+    (void)env, (void)cls;
+    hv_audio_mic_allowed();
 }
 
 /* ---- A new Mac: its files, the boot ROM from Apple, and macOS restored on it (HomeActivity's New Mac) ---- */

@@ -1,3 +1,4 @@
+#include "state_io.h"
 #include "harness.h"
 
 #include <fcntl.h>
@@ -409,6 +410,75 @@ static void test_virtio_net(void) {
     check("RX used length", used_len, 76);
 }
 
+/* Two sound devices, a speaker and a microphone: playing must not start the host's recording. */
+static int plays, records, may_record;
+static int play(void *o, unsigned ch, unsigned fmt, unsigned hz) { (void)o, (void)ch, (void)fmt, (void)hz; plays++; return 0; }
+static int record(void *o, unsigned ch, unsigned fmt, unsigned hz) { (void)o, (void)ch, (void)fmt, (void)hz; records++; return may_record ? 0 : -1; }
+static uint32_t snd_ask(uint64_t bar, uint64_t ring, const void *req, uint32_t len, uint32_t room) {
+    static uint64_t at = VMAPPLE_MEM + 0x500000;
+    memcpy(ram(at), req, len);
+    memset(ram(at + 0x100), 0, room);
+    put_desc(ring, 0, at, len, 1, 1);
+    put_desc(ring, 1, at + 0x100, room, 2, 0);
+    offer(ring, 0);
+    wr16(bar + 0x3000, 0);
+    return rd32(at + 0x100);
+}
+static void test_virtio_snd(void) {
+    HvVirtioSnd *d[2] = {board.snd, board.snd_in};
+    for (int i = 0; i < 2; i++) {
+        int slot = (int)find_slot(0x1af4, 0x1059, i);
+        check("virtio-snd enumerated", slot >= 0 && slot < 32, 1);
+        if (slot < 0 || slot >= 32) return;
+        d[i]->backend = (HvVirtioSndBackend){.start = play, .rx_start = record};
+        uint64_t bar = VMAPPLE_PCIE_MMIO + 0x800000 + (uint64_t)i * 0x10000;
+        uint64_t ring = setup_virtio(slot, bar, VMAPPLE_MEM + 0x600000 + (uint64_t)i * 0x20000);
+        for (int k = 0; k < 3; k++) check("one jack, stream, channel map", rd32(bar + 0x2000 + (uint64_t)k * 4), 1);
+        uint32_t info[4] = {0x0100, 0, 1, 32}, both[4] = {0x0100, 0, 2, 32}, second[4] = {0x0100, 1, 1, 32};
+        check("stream info", snd_ask(bar, ring, info, 16, 36), 0x8000);
+        check("stream direction", rd8(VMAPPLE_MEM + 0x500100 + 4 + 24), (uint64_t)i);
+        check("no two streams", snd_ask(bar, ring, both, 16, 68), 0x8001);
+        check("no second stream", snd_ask(bar, ring, second, 16, 36), 0x8001);
+        uint8_t params[24] = {0x01, 0x01};
+        params[20] = 2, params[21] = HV_VSND_FMT_FLOAT, params[22] = HV_VSND_RATE_48000;
+        check("parameters", snd_ask(bar, ring, params, 24, 4), 0x8000);
+        uint32_t prepare[2] = {0x0102, 0}, start[2] = {0x0104, 0}, wrong[2] = {0x0104, 1};
+        check("prepare", snd_ask(bar, ring, prepare, 8, 4), 0x8000);
+        check("start of a stream it has not", snd_ask(bar, ring, wrong, 8, 4), 0x8001);
+        check("start", snd_ask(bar, ring, start, 8, 4), 0x8000);
+        check("host playback", (uint64_t)plays, 1);
+        check("host recording", (uint64_t)records, (uint64_t)i);
+    }
+    may_record = 1; /* the user has allowed it meanwhile */
+    hv_virtio_snd_poll(board.snd_in);
+    check("no second try unasked", (uint64_t)records, 1);
+    board.snd_in->rx_retry = 1;
+    hv_virtio_snd_poll(board.snd_in), hv_virtio_snd_poll(board.snd_in);
+    check("recording once allowed", (uint64_t)records, 2);
+    check("recording is on", (uint64_t)board.snd_in->rx_backend_active, 1);
+    /* Saved and loaded again: each keeps what it is. A state of the one device both used to be still loads. */
+    for (int i = 0; i < 2; i++) {
+        HvStateBuf b;
+        HvStateReader r;
+        hv_sbuf_init(&b);
+        check("sound saved", (uint64_t)hv_virtio_snd_save(d[i], &b), 0);
+        hv_sread_init(&r, b.data, b.len);
+        check("sound loaded", (uint64_t)hv_virtio_snd_load(d[i], &r, 0), 0);
+        check("its direction stays", (uint64_t)d[i]->dirs, (uint64_t)i + 1);
+        hv_sbuf_free(&b);
+    }
+    HvVirtioSnd *old = hv_virtio_snd_create(&m, board.pcie, HV_VSND_OUT | HV_VSND_IN), *now = hv_virtio_snd_create(&m, board.pcie, HV_VSND_OUT);
+    HvStateBuf b;
+    HvStateReader r;
+    hv_sbuf_init(&b);
+    old->vio.pci.slot = now->vio.pci.slot;
+    check("old sound saved", (uint64_t)hv_virtio_snd_save(old, &b), 0);
+    hv_sread_init(&r, b.data, b.len);
+    check("old sound loaded", (uint64_t)hv_virtio_snd_load(now, &r, 0), 0);
+    check("and is both again", (uint64_t)now->dirs, 3);
+    hv_sbuf_free(&b);
+}
+
 /* The memory balloon: a new target reaches the driver (config change interrupt), inflated 16 KB pages go back
    to the OS (with the RAM file under the board, as holes: they read as zero at once), a page with only some
    of its 4 KB quarters stays, a driver listing one page number per 16 KB page works too, and deflate counts. */
@@ -578,6 +648,7 @@ int main(void) {
     test_bdif(&root, &aux);
     test_virtio_blk(&aux);
     test_virtio_net();
+    test_virtio_snd();
     test_virtio_balloon();
     test_aes();
     /* MSI frame: valid type register, doorbell pends the INTID */

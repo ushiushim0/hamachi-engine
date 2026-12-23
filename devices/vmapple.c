@@ -246,6 +246,7 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     hv_virtio_input_poll(b->keyboard);
     hv_virtio_input_poll(b->mouse);
     hv_virtio_snd_poll(b->snd);
+    hv_virtio_snd_poll(b->snd_in);
     hv_virtio_usb_poll(b->vusb);
     hv_virtio_balloon_poll(b->balloon);
     hv_virtio_vt_poll(b->vt);
@@ -359,7 +360,7 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
     if (order && !strcmp(order, "swap")) b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_MOUSE);
     b->keyboard = hv_virtio_input_create(m, b->pcie, HV_VINPUT_KEYBOARD);
     if (!order) b->mouse = hv_virtio_input_create(m, b->pcie, HV_VINPUT_MOUSE);
-    if (!getenv("HV_NO_SOUND")) b->snd = hv_virtio_snd_create(m, b->pcie);
+    if (!getenv("HV_NO_SOUND")) b->snd = hv_virtio_snd_create(m, b->pcie, HV_VSND_OUT);
     if (getenv("HV_BALLOON")) {
         b->balloon = hv_virtio_balloon_create(m, b->pcie, b->ram, VMAPPLE_MEM, ram_size, b->ram_fd);
         hv_virtio_balloon_set_target(b->balloon, (uint64_t)atoll(getenv("HV_BALLOON")) << 20);
@@ -369,7 +370,8 @@ int hv_vmapple_create(HvVmapple *b, HvMachine *m, HvCpu *cpu, uint64_t ram_size,
         b->vusb = hv_virtio_usb_create(m, b->pcie);
         b->bdif->usb = b->vusb;
     }
-    b->vt = hv_virtio_vt_create(m, b->pcie, b->pvg); /* last: the others keep their PCI slots with and without it */
+    b->vt = hv_virtio_vt_create(m, b->pcie, b->pvg); /* after the others: they keep their PCI slots with and without it */
+    if (b->snd) b->snd_in = hv_virtio_snd_create(m, b->pcie, HV_VSND_IN);
 
     m->tick = tick;
     m->timer_tick = timer_tick;

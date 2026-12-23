@@ -28,9 +28,7 @@
 #define CHMAP_FL 3
 #define CHMAP_FR 4
 
-#define NUM_JACKS 2
-#define NUM_STREAMS 2
-#define NUM_CHMAPS 2
+#define NUM_STREAMS 2 /* at most: an output and an input */
 
 static int logging(void) {
     static int on = -1;
@@ -96,6 +94,21 @@ static void flush_rx_pending(HvVirtioSnd *d) {
 
 /* ---- control queue ---- */
 
+static uint32_t nstreams(const HvVirtioSnd *d) {
+    return d->dirs == (HV_VSND_OUT | HV_VSND_IN) ? 2 : 1;
+}
+
+/* What the guest's stream (jack, channel map) `id` is here: 0 = output, 1 = input, NUM_STREAMS = there is none. */
+static uint32_t direction(const HvVirtioSnd *d, uint32_t id) {
+    if (id >= nstreams(d)) return NUM_STREAMS;
+    return d->dirs & HV_VSND_OUT ? id : 1;
+}
+
+static void start_rx_backend(HvVirtioSnd *d) {
+    d->rx_backend_active = d->backend.rx_start &&
+                           d->backend.rx_start(d->backend.opaque, d->rx_channels, d->rx_format, d->rx_rate_hz) == 0;
+}
+
 static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
     HvVirtio *v = &d->vio;
     uint8_t req[32] = {0}, resp[4 + NUM_STREAMS * 32];
@@ -107,17 +120,17 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
     memcpy(&start, req + 4, 4);
     memcpy(&count, req + 8, 4);
     memcpy(&size, req + 12, 4);
-    stream = start; /* virtio_snd_pcm_hdr: stream_id at the same place */
+    stream = direction(d, start); /* virtio_snd_pcm_hdr: stream_id at the same place */
     if (got < 4) code = 0;
     switch (code) {
     case R_PCM_INFO:
-        if (count == 0 || start + count > NUM_STREAMS || size < 28 || size > 32) {
+        if (count == 0 || count > nstreams(d) || start > nstreams(d) - count || size < 28 || size > 32) {
             status = S_BAD_MSG;
             break;
         }
         for (uint32_t i = 0; i < count; i++) {
             uint8_t *out = resp + 4 + i * size;
-            uint32_t id = start + i;
+            uint32_t id = direction(d, start + i);
             uint64_t formats = 1ull << HV_VSND_FMT_S16 | 1ull << HV_VSND_FMT_S32 | 1ull << HV_VSND_FMT_FLOAT;
             uint64_t rates = 1ull << HV_VSND_RATE_44100 | 1ull << HV_VSND_RATE_48000;
             memcpy(out + 8, &formats, 8);
@@ -129,13 +142,13 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
         rlen = 4 + count * size;
         break;
     case R_CHMAP_INFO:
-        if (count == 0 || start + count > NUM_CHMAPS || size < 8 || size > 32) {
+        if (count == 0 || count > nstreams(d) || start > nstreams(d) - count || size < 8 || size > 32) {
             status = S_BAD_MSG;
             break;
         }
         for (uint32_t i = 0; i < count; i++) {
             uint8_t *out = resp + 4 + i * size;
-            uint32_t id = start + i;
+            uint32_t id = direction(d, start + i);
             out[4] = (uint8_t)(id == 0 ? 0 : 1); /* 0 = output, 1 = input */
             out[5] = 2;
             out[6] = CHMAP_FL;
@@ -143,14 +156,14 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
         }
         rlen = 4 + count * size;
         break;
-    case R_JACK_INFO: /* jack 0: line-out, jack 1: mic-in, both connected */
-        if (count == 0 || start + count > NUM_JACKS || size < 20 || size > 32) {
+    case R_JACK_INFO: /* line-out and mic-in, connected */
+        if (count == 0 || count > nstreams(d) || start > nstreams(d) - count || size < 20 || size > 32) {
             status = S_BAD_MSG;
             break;
         }
         for (uint32_t i = 0; i < count; i++) {
             uint8_t *out = resp + 4 + i * size;
-            uint32_t id = start + i;
+            uint32_t id = direction(d, start + i);
             if (id == 0) {
                 put32(out + 8, 0x01014010);  /* HDA pin default: line out, rear, green */
                 put32(out + 12, 0x10);       /* pin capabilities: output */
@@ -228,11 +241,7 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
                 atomic_store(&d->rx_consumed, cur);
                 d->rx_clock_start_ns = now_ns();
                 d->rx_clock_start_bytes = cur;
-                d->rx_backend_active = 0;
-                if (d->backend.rx_start &&
-                    d->backend.rx_start(d->backend.opaque, d->rx_channels, d->rx_format, d->rx_rate_hz) == 0) {
-                    d->rx_backend_active = 1;
-                }
+                start_rx_backend(d);
             }
         } else {
             status = S_BAD_MSG;
@@ -283,7 +292,7 @@ static uint32_t control(HvVirtioSnd *d, const HvVirtqElem *e) {
     return hv_virtq_write(v, e, 0, resp, rlen);
 }
 
-/* ---- transmit (playback, stream 0) ---- */
+/* ---- transmit (playback) ---- */
 
 static void fill_ring(HvVirtioSnd *d) {
     HvVirtio *v = &d->vio;
@@ -318,7 +327,7 @@ static void take_tx(HvVirtioSnd *d) {
     fill_ring(d);
 }
 
-/* ---- receive (capture / microphone, stream 1) ---- */
+/* ---- receive (capture / microphone) ---- */
 
 static void take_rx(HvVirtioSnd *d) {
     HvVirtio *v = &d->vio;
@@ -361,6 +370,10 @@ void hv_virtio_snd_poll(HvVirtioSnd *d) {
     }
 
     /* Capture stream: fill pending RX buffers from rx_ring (or silent wall clock). */
+    if (atomic_load_explicit(&d->rx_retry, memory_order_relaxed)) {
+        atomic_store(&d->rx_retry, 0);
+        if (d->rx_running && !d->rx_backend_active) start_rx_backend(d);
+    }
     take_rx(d);
     if (d->rx_running && d->rx_frame_bytes) {
         if (!d->rx_backend_active) {
@@ -469,16 +482,17 @@ static void notify(HvVirtio *v, int q) {
     } /* event queue: kept for events we never send */
 }
 
-HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus) {
+HvVirtioSnd *hv_virtio_snd_create(HvMachine *m, HvPcie *bus, int dirs) {
     HvVirtioSnd *d = calloc(1, sizeof *d);
+    d->dirs = dirs;
     HvVirtio *v = &d->vio;
     hv_virtio_init(v, m, 25, 0x040100, 4, 0); /* sound device, multimedia audio */
     v->dev = d;
     v->notify = notify;
-    uint32_t jacks = NUM_JACKS, streams = NUM_STREAMS, chmaps = NUM_CHMAPS;
-    memcpy(v->config, &jacks, 4);
-    memcpy(v->config + 4, &streams, 4);
-    memcpy(v->config + 8, &chmaps, 4);
+    uint32_t n = nstreams(d);
+    memcpy(v->config, &n, 4);     /* jacks */
+    memcpy(v->config + 4, &n, 4); /* streams */
+    memcpy(v->config + 8, &n, 4); /* channel maps */
     v->config_len = 12;
     d->ring = calloc(1, HV_VSND_RING);
     d->rx_ring = calloc(1, HV_VSND_RING);
@@ -511,10 +525,7 @@ void hv_virtio_snd_resume(HvVirtioSnd *d) {
     if (d->rx_running) {
         d->rx_clock_start_ns = now_ns();
         d->rx_clock_start_bytes = atomic_load(&d->rx_written);
-        if (!d->rx_backend_active && d->backend.rx_start &&
-            d->backend.rx_start(d->backend.opaque, d->rx_channels, d->rx_format, d->rx_rate_hz) == 0) {
-            d->rx_backend_active = 1;
-        }
+        if (!d->rx_backend_active) start_rx_backend(d);
     }
 }
 
@@ -540,7 +551,7 @@ int hv_virtio_snd_save(HvVirtioSnd *d, HvStateBuf *b) {
     }
     if (hv_virtio_save(&d->vio, b) != 0) return -1;
 
-    /* Output stream (stream 0) */
+    /* Output stream */
     hv_sbuf_u32(b, (uint32_t)d->channels);
     hv_sbuf_u32(b, (uint32_t)d->format);
     hv_sbuf_u32(b, (uint32_t)d->rate);
@@ -570,7 +581,7 @@ int hv_virtio_snd_save(HvVirtioSnd *d, HvStateBuf *b) {
     hv_sbuf_u64(b, d->underruns);
     hv_sbuf_u64(b, d->xfers);
 
-    /* Capture stream (stream 1) */
+    /* Capture stream */
     hv_sbuf_u32(b, (uint32_t)d->rx_channels);
     hv_sbuf_u32(b, (uint32_t)d->rx_format);
     hv_sbuf_u32(b, (uint32_t)d->rx_rate);
@@ -679,6 +690,9 @@ int hv_virtio_snd_load(HvVirtioSnd *d, HvStateReader *r, int dry_run) {
     HvStateReader vr = *r;
     vr.pos = vio_pos;
     if (hv_virtio_load(&d->vio, &vr, 0) != 0) return -1;
+    uint32_t streams;
+    memcpy(&streams, d->vio.config + 4, 4);
+    if (streams == 2) d->dirs = HV_VSND_OUT | HV_VSND_IN; /* a state from when one device was both */
 
     uint64_t now = now_ns();
     d->channels = channels;

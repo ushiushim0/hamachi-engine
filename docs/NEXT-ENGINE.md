@@ -527,3 +527,14 @@ macOS works through its list for more than ten minutes after each start. Nothing
 animations switched off. colorsync's steady 6-14 % of a core was ours after all: every start before the fixed display UUID (pvg_lite.c) left
 a record in the guest's `/Library/Caches/ColorSync/com.apple.colorsync.devices`, 130 of them on the test Mac, and WindowServer asks for the display's profile every two or three seconds. With that cache
 deleted (as root; macOS makes it again at once: 65,871 -> 808 bytes) it takes 0.1 %. Macs made with the releases up to 0.1.5.3 have such a cache; new ones do not.
+
+**The first minutes after a start, on a disk that keeps its changes** (`bootload.sh`: the VM's CPU time every 5 s, macOS's `ps` every two minutes; Fold7, cool, 2026-12-24; answers the open question of
+phase 0). From the login window on: 400 % for 150 s, 150-400 % until 220-245 s, then 30-60 % with my command loop running. About 770 CPU seconds in all, at 2.0 GHz, which is the power limit. With the overlay it is over
+ten minutes, every time, because the finished work is thrown away. There is no one culprit: 400 kinds of process; the largest are Siri AI 53 s, launchd 27, WindowServer 24, siriactionsd 19, mobileassetd 16,
+corespotlightd 16, softwareupdated 14. **Without effect**: the Siri icon off, the desktop's widgets hidden, no automatic download of updates (all three together, one start: 775 CPU seconds after four minutes
+instead of 769, and the same processes ran, Siri and the widgets' too). So nothing for `/.henge/lighten` here; a resume from a suspended Mac is what avoids these minutes.
+
+**Two sound devices** (2026-12-24). macOS starts all streams of a virtio-snd device together: with speaker and microphone in one, the phone's microphone was open whenever macOS played a sound (Android's green
+sign). Now they are two devices with one stream each (`HV_VSND_OUT`, `HV_VSND_IN`), as in Apple's own Virtualization sample; the microphone comes last on the bus, so the others keep their slots. Checked on
+27.2: a beep opens the output only, the Sound settings' input tab opens the microphone and its level moves, closing it ends it. A state saved with the one device still loads (its config says two streams) and
+stays so until macOS starts afresh. The app asks for Android's permission only when something first records; until it is given the guest hears silence, then the microphone (`rx_retry`).
