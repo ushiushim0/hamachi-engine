@@ -341,7 +341,7 @@ int main(int argc, char **argv) {
     m.trace = trace;
     m.watch_va = watch;
     m.watch_pa = watch_pa;
-    m.stats_interval = stats;
+    if (stats) m.stats_interval = stats;
     m.chain = !no_chain && brk == ~0ull;
     signal(SIGINT, on_signal);
     signal(SIGTERM, on_signal);

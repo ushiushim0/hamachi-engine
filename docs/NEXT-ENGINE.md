@@ -196,6 +196,8 @@ of two for a block's hot and cold parts and for a chained site with its conditio
 Fold7, cold launches (all translations thrown away before each; Calculator + TextEdit + System Settings, 3 rounds interleaved):
 0: 12.89 s, 2: 11.65, **4: 11.48 (-11 %)**, 8: 12.04, 16: 12.29. The usual job: 0: 43.2 s, 4: 43.0, 2: 44.9, 8: +2.5 % with
 5 % more cycles and 16 % more L1I misses. Only ~8 % of the blocks made ahead are reached (a lower bound). Default 4.
+While YouTube's page opens (2026-12-23, `fah.sh`, resumed desktop, first minute): with 4 / 1 / 0 the engine holds 6.0 / 5.2 / 4.75 million blocks at its end, so most of what is made ahead is wanted
+sooner or later and "reached" counts too few; the sums of the pictures shown differ less than two equal runs do (446, 444 with 4; 454 with 1; 422 with 0). No reason to change the 4.
 Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
 wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
 
@@ -289,6 +291,24 @@ real work of a frame, with no place of ours that stands out. During it macOS's o
 **The limit is heat.** Resumed at 38 C skin, the Fold7 is at 42 C and down to 1.36 GHz on all eight cores within half a minute of four busy vCPUs; at two busy cores it settles at 1.7-2.0 GHz. Judge a film
 only from a cool phone, and note the limits next to the pictures (`lf2.sh` in the scratchpad records on the phone itself). `sched_setattr` with a utilization clamp is refused to apps on this phone
 (EPERM), so a thread cannot ask for a lower clock.
+
+**The build of 12-21 against today's, same phone, same steps** (2026-12-23; cold start on a throw-away disk, then quiet until load < 4 and skin <= 39.9, YouTube's 720p60 for 3 minutes; one run each).
+The old build (no decoder for the guest) shows 22-52 pictures a second in the first minute and then stays at 27-31, evenly: YouTube has most likely gone down to its 30 fps film (not counted in that
+build). Today's gets 55-61 pictures a second from YouTube all the time (counted at the decoder) and shows 53-57 from 52 s on at 1.0-1.2 GHz and 45 C. Work a picture shown, cores x clock: 76-80 million
+cycles then, 53 now. Today's low points: 28-31/s at 10, 31 and 41 s (all four CPUs busy with the page), and 40-47/s at 135-166 s, when the phone reclaims memory (stall 10-20 %, 640-900 MB of the
+app in zram; the old build stalls at the same time).
+
+**YouTube from a cool phone** (Big Buck Bunny 60fps, resumed desktop, 2026-12-23), pictures a second on the screen: first 10 s 57, then 32-37 for twenty seconds while the page is still loading (all four
+vCPUs full, pages coming back out of zram, the clock already down to 1.36 GHz), 54-62 from there on. Minutes three and four: 57-59 with at most three pictures in ten seconds later than 34 ms, at 45 C
+skin and 1.0-1.3 GHz. So a film that has started holds; the start is what is left.
+
+**210 MB for nothing after a resume** (2026-12-23). In five runs of five the picture broke down (0.4-31 /s) 32-47 s after YouTube was opened from a resumed desktop, and in the same five seconds 130-230 MB of
+the app went into zram. `smt.sh` (smaps before and after): four areas of 64 MB, all there right after the resume, 10 MB of each in use a minute later: the branch-target caches. A fresh process has them as
+untouched zero pages, 16 tables of 4 MB a CPU of which macOS fills three; hv_machine_reset_after_load wrote zeros to all of them. Now only the tables ever filled are cleared (ijc_tables_used), and of the
+write hints only the CPUs' there are. Two runs since: app 190 MB smaller from the start, 217 and 223 MB in zram after a minute (272-400 before), the lowest five seconds after the page came up 31.6 and 46.5 /s
+(0.4, 13.6, 22, 26, 28.5 before).
+
+**Not the cause**: the guest's disk is read through the phone's page cache, so the same data could sit there twice. It does not: 51 MB of disk.img were cached during a film (`mincore`).
 
 **What stopped films after that was memory, not speed.** VM 6-7 GB of 11.4: guest 4, translated code and its tables 2.4 with the 1280 MB region, GPU 0.7-1.4. When our own pages come back out of zram at
 50 MB/s the picture stops for 0.2-1 s. MemAvailable says 0.9-1.2 GB all the while and PSI stays under 10 %; the process's **major faults** (/proc/self/stat, field 12) are the sign to go by. Two cures:

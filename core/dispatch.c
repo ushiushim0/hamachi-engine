@@ -1713,7 +1713,7 @@ static void print_stats(HvCpu *cpu, int force) {
                     RATE(flush_checked), RATE(flush_check_entries), RATE(flush_check_bad), RATE(flush_check_af));
         fprintf(stderr, "  cache drops/s: full %.0f, ASID %.0f, user VA %.0f, kernel VA %.0f, code %.0f (whole user half %.0f, filter full %.0f, big user range %.0f)\n", RATE(reset_why[0]),
                 RATE(reset_why[1]), RATE(reset_why[2]), RATE(reset_why[3]), RATE(reset_why[4]), RATE(reset_why[5]), RATE(reset_why[6]), RATE(reset_why[7]));
-        { /* block hash health: chain lengths and how much of it is stale */
+        if (m->nblocks < 1 << 19) { /* block hash health: chain lengths and how much of it is stale (seconds of walking with millions of blocks) */
             uint64_t used = 0, stale = 0, maxlen = 0, sumsq = 0;
             uint32_t worst = 0;
             for (uint32_t h = 0; h < HV_BLOCK_HASH; h++) {
@@ -2094,7 +2094,7 @@ void hv_machine_reset_after_load(HvMachine *m) {
         if (r->code_wstart) memset(r->code_wstart, 0, r->npages * sizeof *r->code_wstart);
         if (r->code_wend) memset(r->code_wend, 0, r->npages * sizeof *r->code_wend);
         if (r->code_spared) memset(r->code_spared, 0, r->npages * sizeof *r->code_spared);
-        if (r->whint) memset(r->whint, 0, r->npages * HV_MAX_CPUS * sizeof *r->whint);
+        if (r->whint) memset(r->whint, 0, r->npages * (size_t)m->ncpus * sizeof *r->whint); /* CPU by CPU: the rest was never written */
         if (r->ijc_va) memset(r->ijc_va, 0, r->npages * sizeof *r->ijc_va);
         if (r->xhead) memset(r->xhead, 0, r->npages * sizeof *r->xhead);
         if (r->cva) memset(r->cva, 0, r->npages * sizeof *r->cva);
@@ -2104,7 +2104,10 @@ void hv_machine_reset_after_load(HvMachine *m) {
         if (!c) continue;
         HvPerCpu *p = &m->percpu[i];
         memset(p->jc, 0, sizeof p->jc);
-        if (p->ijc) memset(p->ijc, 0, (size_t)HV_IJC_TABLES * HV_IJC_TABLE_BYTES);
+        /* Only the tables ever filled: in the new process of a resume none is, and writing zeros to all of them took 64 MB
+           a CPU for nothing. macOS fills 9 to 12 MB of them; the phone put the other 210 MB into zram a minute later, during a film. */
+        for (int t = 0; p->ijc && t < HV_IJC_TABLES; t++)
+            if (p->ijc_tables_used >> t & 1) memset(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
         memset(p->ijc_pages, 0, sizeof p->ijc_pages);
         memset(p->ijc_keyed, 0, sizeof p->ijc_keyed);
         p->ijc_keyed_count = 0;

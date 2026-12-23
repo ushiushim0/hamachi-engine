@@ -1557,9 +1557,13 @@ static int state_save(HvVmapple *b, const char *path, int stop) {
         struct statvfs vfs;
         int room = statvfs(slash ? dir : ".", &vfs) != 0 || (uint64_t)vfs.f_bavail * vfs.f_frsize > (3ull << 30) + used * HV_STATE_PAGE;
         code_name(path, code_path, sizeof code_path);
-        /* The oldest code is from the start and the login: 230 MB a segment with its tables, to write now and to hold after the resume. */
+        /* The oldest code is from the start and the login: 230 MB a segment with its tables, to write now and to hold after the
+           resume. What does not fit beside the guest's memory costs more than it saves: on the Fold7 (11.4 GB, guest 4) three
+           segments put 1 GB of the machine into zram at the resume, and a film opened after it came back at 6-14,000 pages a
+           second (2026-12-23). So there only the segment being filled and the keep area go along. */
         const char *segs = getenv("HV_CODE_KEEP_SEGS");
-        hv_code_drop_old(b->m, segs && *segs ? atoi(segs) : 3);
+        uint64_t phone = (uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE);
+        hv_code_drop_old(b->m, segs && *segs ? atoi(segs) : phone > b->ram_size + (10ull << 30) ? 3 : 0);
         if (room) code = hv_code_save_begin(b->m, code_path);
         else unlink(code_path);
         hv_machine_drop_code(b->m);
