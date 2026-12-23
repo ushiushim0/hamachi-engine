@@ -1,6 +1,7 @@
 #include "translate.h"
 #include "emulate.h"
 
+#include <arm_neon.h>
 #include <string.h>
 #include <stdio.h>
 #include <pthread.h>
@@ -127,6 +128,8 @@ typedef struct {
     uint8_t opi[HV_MAX_BLOCK_INSNS];    /* loads and stores: which of ops, plus 1 */
     uint8_t goes[HV_MAX_BLOCK_INSNS];   /* a conditional branch the block goes on after */
     int in_copy;                        /* in emit_group_copies */
+    const uint64_t *labels;             /* HV_JOIN: page_labels */
+    int end_sure;                       /* the block ran on into a label or ended in a B: what comes next always does */
     uint8_t keeps[HV_MAX_BLOCK_INSNS];  /* insn_preserves_scratch's answer: 4, 1 for keep_a, 2 for keep_u; 0: not asked yet */
     HvMemOp ops[HV_MAX_BLOCK_INSNS];
     uint32_t stolen;                    /* the registers is_stolen says yes to, a bit each */
@@ -926,7 +929,51 @@ static void translate_pac(Emit *e, uint32_t insn) {
 /* HV_SUPERBLOCKS=n: a block goes on past up to n conditional branches (the taken side leaves out of line), and its groups
    with it. Compilers put the likely side after the branch, but for one that goes back: that is a loop's, where the block ends.
    plan_groups decides (goes), so that groups and translation agree. */
+/* HV_JOIN: the places in a page its own direct jumps go to (B, B.cond, CBZ, TBZ; not BL, whose targets follow a RET or a B),
+   a bit each: where the paths of a function come together. The page is looked over in parts, as blocks need them: the part a
+   block is in and those beside it, so a jump from further away is missed (only a hint). Again when the page changed. */
+#ifndef LABEL_PART
+#define LABEL_PART 128
+#endif
+typedef struct { const uint32_t *page; uint32_t gen, parts; uint64_t bit[64]; } Labels;
+#define NLABELS 512
+static __thread Labels labels_of[NLABELS];
+static void labels_part(Labels *l, const uint32_t *page, uint32_t part) {
+    const uint32_t *p = page + part * LABEL_PART, *end = p + LABEL_PART;
+    for (; p < end; p += 16) {
+        /* The top bytes of 16 instructions: 000101xx B, x01101xx CBZ and TBZ, 54 B.cond. */
+        uint8x16_t t = vld4q_u8((const uint8_t *)p).val[3];
+        uint8x16_t is = vorrq_u8(vorrq_u8(vceqq_u8(vandq_u8(t, vdupq_n_u8(0xfc)), vdupq_n_u8(0x14)),
+                                          vceqq_u8(vandq_u8(t, vdupq_n_u8(0x7c)), vdupq_n_u8(0x34))),
+                                 vceqq_u8(t, vdupq_n_u8(0x54)));
+        uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(is), 4)), 0) & 0x1111111111111111ull;
+        for (; m; m &= m - 1) {
+            const uint32_t *at = p + (__builtin_ctzll(m) >> 2);
+            uint32_t w = *at;
+            int32_t to = (w >> 26) == 5 ? (int32_t)(w << 6) >> 6 : (w & 0x7e000000) == 0x36000000 ? (int32_t)(w << 13) >> 18 : (int32_t)(w << 8) >> 13;
+            to += (int32_t)(at - page);
+            if ((uint32_t)to < 4096) l->bit[to >> 6] |= 1ull << (to & 63);
+        }
+    }
+    l->parts |= 1u << part;
+}
+static const uint64_t *page_labels(const uint32_t *page, uint32_t gen, uint32_t at) {
+    Labels *l = &labels_of[(uint32_t)((uintptr_t)page >> HV_TLB_PAGE_BITS) * 0x9e3779b1u >> 23];
+    if (l->page != page || l->gen != gen) {
+        l->page = page, l->gen = gen, l->parts = 0;
+        memset(l->bit, 0, sizeof l->bit);
+    }
+    uint32_t want = (uint32_t)(((7ull << at / LABEL_PART) >> 1) & (0xffffffffull >> (32 - 4096 / LABEL_PART))); /* the one before, its own, the one after */
+    for (uint32_t todo = want & ~l->parts; todo; todo &= todo - 1) labels_part(l, page, (uint32_t)__builtin_ctz(todo));
+    return l->bit;
+}
+static int is_label(const Emit *e, uint64_t pc) {
+    uint32_t i = (uint32_t)(pc >> 2) & 4095;
+    return e->labels && (e->labels[i >> 6] >> (i & 63) & 1);
+}
+
 static int goes_past(const Emit *e, uint32_t insn, uint64_t pc, uint32_t i, uint32_t passed) {
+    if ((hv_knob[HV_K_JOIN] & 1) && is_label(e, pc + 4)) return 0;
     if (passed >= (uint32_t)hv_knob[HV_K_SUPERBLOCKS] || i + 1 >= JOIN_INSNS || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page) return 0;
     if ((insn & 0xff000000) == 0x54000000) return (insn & 0xf) < 14 && !((insn >> 23) & 1);
     if ((insn & 0x7e000000) == 0x34000000) return !((insn >> 23) & 1);
@@ -2564,6 +2611,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         uint32_t insn = code[i];
         e->plan_read = i + 1;
         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
+        if (i > 0 && (hv_knob[HV_K_JOIN] & 2) && is_label(e, va + 4ull * i)) break;
         HvInsnKind kind = hv_kind(insn);
         e->kind[i] = (uint8_t)kind, e->opi[i] = 0, e->keeps[i] = 0, e->gid[i] = -1, e->goes[i] = 0;
         e->nkind = i + 1;
@@ -2784,6 +2832,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->cold_small = hv_cold_small;
     e->ncsites = e->ncs_fix = e->ntramp_fix = 0;
     e->in_copy = 0;
+    e->labels = hv_knob[HV_K_JOIN] & 3 ? page_labels(code - ((b->va >> 2) & 4095), b->gen, (uint32_t)(b->va >> 2) & 4095) : NULL;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -2798,6 +2847,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
+        if (i > 0 && (hv_knob[HV_K_JOIN] & 2) && is_label(e, pc)) break;
         e->cur_pc = pc;
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
@@ -2839,6 +2889,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         i++;
         if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS || e->ncsites + 8 > MAX_CSITES || e->ncs_fix + 8 > MAX_CSITES || e->ntramp_fix + 8 > MAX_TRAMP_FIX) break;
     }
+    e->end_sure = !ended || (code[i - 1] >> 26) == 5;
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
     uint32_t inline_words = e->n;
@@ -3186,6 +3237,23 @@ int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, i
     uint32_t cs_off;
     uint32_t need_hot = e->nhot + pad;
     uint32_t need_cs = e->cold_small ? e->ncsites : 0;
+    /* HV_JOIN & 4: the block before ends in a B to this one and nothing lies between: this one starts in its place. */
+    HvAheadSite *into = NULL;
+    uint32_t *hot0 = c->hot;
+    if (!is_first && (hv_knob[HV_K_JOIN] & 4) && e->cold_small && !e->flat && !pad && batch->nsites && c->m == m && c->hot) {
+        for (uint32_t k = batch->nsites; k-- && !into;) {
+            HvAheadSite *s = &batch->sites[k];
+            if (s->from != b - 1) break;
+            if (s->last && s->target == b->va && s->from->flags == b->flags && s->from->pg == b->pg && s->from->ram == b->ram && s->from->gen == b->gen &&
+                (s->site_rx + 1 == c->hot || (s->site_rx + 2 == c->hot && s->site_rx[1] == HV_JIT_PAD)))
+                into = s;
+        }
+        if (into) { /* the block after this one starts 8-byte aligned again */
+            if (e->hot[e->nhot - 1] == HV_JIT_PAD) e->nhot--;
+            if ((into->site_rx + e->nhot - hot0) & 1) e->hot[e->nhot++] = HV_JIT_PAD;
+            need_hot = e->nhot;
+        }
+    }
     if (is_first) {
         if (chunk_take(m, e->keep, need_hot, e->ncold, need_cs, &dst, &cold, &tramp, &cs_dst, &cs_off) != 0)
             return -1;
@@ -3207,8 +3275,8 @@ int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, i
             clear_emit_slots(m, e);
             return -1;
         }
-        dst = c->hot;
-        c->hot += need_hot;
+        dst = into ? into->site_rx : c->hot;
+        c->hot = dst + need_hot;
         c->cold -= e->ncold;
         cold = c->cold;
         tramp = c->tramp;
@@ -3217,12 +3285,17 @@ int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, i
         if (c->cs_on) c->cs_used += need_cs;
     }
     if (place_patch(m, e, dst, cold, tramp, cs_dst, cs_off) != 0) {
-        c->hot = dst;
+        c->hot = into ? hot0 : dst;
         c->cold = cold + e->ncold;
         if (c->cs_on) c->cs_used = cs_off;
         if (is_first) batch->active = 0;
         clear_emit_slots(m, e);
         return -1;
+    }
+    if (into) {
+        m->slots[into->slot] = (uint64_t)(uintptr_t)dst; /* chained, with no B to rewrite: they go together, being one after the other */
+        m->slot_site[into->slot] = 0;
+        into->same_page = 0;
     }
     batch->hot_hi = c->hot;
     batch->cold_lo = c->cold;
@@ -3255,7 +3328,9 @@ int hv_translate_place_deferred(HvMachine *m, HvBlock *b, HvAheadBatch *batch, i
                 .stub_rx = stub_rx,
                 .cond_rx = cond_rx,
                 .same_page = 1,
-                .likely = e->nsite == 1 || e->site[k].target == b->va + 4ull * b->ninsns,
+                .last = !e->site[k].cold && e->cold_small && e->site[k].at + 1 == e->nhot - (e->hot[e->nhot - 1] == HV_JIT_PAD),
+                .sure = !e->site[k].cold && e->end_sure,
+                .likely = e->nsite == 1 || (!e->site[k].cold && e->end_sure && (hv_knob[HV_K_JOIN] & 8)) || e->site[k].target == b->va + 4ull * b->ninsns,
                 .from = b,
             };
         }

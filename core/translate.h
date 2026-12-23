@@ -63,6 +63,8 @@ typedef struct HvAheadSite {
     uint32_t *site_rx;  /* rx addr of B instruction */
     uint32_t *stub_rx;  /* rx addr of stub */
     uint32_t *cond_rx;  /* rx addr of conditional branch, or NULL */
+    uint8_t last;       /* the hot part's last word, but for a pad: the next block can take its place (HV_JOIN) */
+    uint8_t sure;       /* and a B, or the code runs on: what comes there always does */
     uint8_t likely;     /* the block's only exit, or where it falls through to: HV_AHEAD follows these, not a taken B.cond */
     uint8_t same_page;  /* 1 if same-page (slot_xa == 0) and flags == b->flags */
     const HvBlock *from; /* the block it leaves: the target is in its page and state */

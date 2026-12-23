@@ -29,7 +29,7 @@ int hv_far_adrp;
 int hv_cold_small;
 int hv_memfast;
 int hv_knob[HV_K_COUNT];
-static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD", "HV_MEMFAST", "HV_ITOUCH", "HV_TLBI_WAIT", "HV_FALLTHRU", "HV_WARM", "HV_WARM_TRACE"};
+static const char *const hv_knob_names[HV_K_COUNT] = {"HV_NO_RAS", "HV_SUPERBLOCKS", "HV_GROUPS", "HV_WFI_SPIN", "HV_FLUSH", "HV_K1", "HV_K2", "HV_K3", "HV_TLBT", "HV_JIT_CAP", "HV_RECHECK", "HV_SYNC_WAIT", "HV_SWITCH_FLUSH", "HV_RANGE_DROP", "HV_MOVIMM", "HV_PREDSTAT", "HV_WALK_LOG", "HV_HOIST_CHECK", "HV_IJC_PAGES", "HV_DNS_PROXY", "HV_PERFMAP", "HV_SHARE", "HV_KEEP", "HV_SEGS", "HV_CODE_MASK", "HV_KEEP_SEGS", "HV_FAR_ADRP", "HV_IJC_HOT2", "HV_VCLOCK", "HV_COLD_SMALL", "HV_XREFILL", "HV_AHEAD", "HV_MEMFAST", "HV_ITOUCH", "HV_TLBI_WAIT", "HV_FALLTHRU", "HV_WARM", "HV_WARM_TRACE", "HV_JOIN"};
 
 static void knobs_init(void) {
     for (int i = 0; i < HV_K_COUNT; i++)
@@ -59,6 +59,10 @@ static void knobs_init(void) {
        up for good: up to 18 million lookups a second on the Fold7 (2026-12-21), 80-95 % of them for that. Same measure: 45.3 s
        against 47.0 s, 5 % fewer cycles (3 runs each, every one with it better than every one without). */
     if (!getenv("HV_XREFILL")) hv_knob[HV_K_XREFILL] = 1;
+    /* Blocks go on past up to 8 conditional branches, end where other paths come in (1, 2), and the next one follows without
+       a jump (4). Cycles in the scenes: 3-5 % less in code that is translated, 22 % fewer blocks (2026-12-23). */
+    if (!getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = 8;
+    if (!getenv("HV_JOIN")) hv_knob[HV_K_JOIN] = 7;
     if (!getenv("HV_AHEAD")) hv_knob[HV_K_AHEAD] = 4; /* a miss also translates up to 4 likely successors in its page (HvAheadSite.likely): first launches -11 %, the usual job the same (8: -10 % and +2.5 %) */
     /* HV_WARM=48 (off): blocks at most that a miss makes from the list of what ran in earlier starts (warm.c). It halves the misses, but neither first
        launches nor a start got quicker by it (Fold7, 2026-12-22, docs/NEXT-ENGINE.md). */
@@ -145,6 +149,7 @@ static int init_rest(HvMachine *m) {
     hv_knob[HV_K_IJCPAGES] = getenv("HV_IJC_PAGES") ? atoi(getenv("HV_IJC_PAGES")) : 1;
     hv_knob[HV_K_DNSPROXY] = getenv("HV_DNS_PROXY") ? atoi(getenv("HV_DNS_PROXY")) : 1;
     /* So the tests can run the translator these ways too (the iOS and --phone paths read them in knobs_init). */
+    if (getenv("HV_JOIN")) hv_knob[HV_K_JOIN] = atoi(getenv("HV_JOIN"));
     if (getenv("HV_SUPERBLOCKS")) hv_knob[HV_K_SUPERBLOCKS] = atoi(getenv("HV_SUPERBLOCKS"));
     /* The exact check for an access in a page's last 15 bytes, in the access's out-of-line path (code size only):
        on the phone, Golden Gate's boot and login send 80-240K such accesses a second to the helper without it. It

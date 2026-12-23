@@ -456,7 +456,7 @@ static void block_dump(const HvBlock *b, const uint32_t *code) {
 
 static int ahead_queue_has(const uint64_t *q, uint32_t qn, uint64_t v) {
     for (uint32_t i = 0; i < qn; i++)
-        if (q[i] == v) return 1;
+        if ((q[i] & ~1ull) == v) return 1;
     return 0;
 }
 
@@ -525,7 +525,7 @@ retry_lookup:
     uint32_t we0 = mask_code ? __atomic_load_n(&ram->code_wend[pg], __ATOMIC_ACQUIRE) : 0;
     uint32_t ws0 = mask_code ? __atomic_load_n(&ram->code_wstart[pg], __ATOMIC_ACQUIRE) : 0;
 
-    if (ahead_max > 0 && !(mask_code && ws0 != we0)) {
+    if ((ahead_max > 0 || (hv_knob[HV_K_JOIN] & 8)) && !(mask_code && ws0 != we0)) {
         static __thread HvBlock batch_blocks[1 + HV_AHEAD_MAX];
         static __thread HvAheadBatch ahead_batch;
         static __thread uint32_t *pm_hot[1 + HV_AHEAD_MAX], *pm_cold[1 + HV_AHEAD_MAX];
@@ -575,6 +575,8 @@ retry_lookup:
         int nbatch = 1;
         uint64_t q[256];
         uint32_t qh = 0, qt = 0;
+        /* HV_JOIN & 8: only what may not come counts, not what surely does (bit 0 of its place in the queue). */
+        int counted = 0, free_sure = (hv_knob[HV_K_JOIN] & 8) != 0;
         for (uint32_t k = 0; k < ahead_batch.nsites && qt < 256; k++) {
             const HvAheadSite *s = &ahead_batch.sites[k];
             if (!s->same_page || !s->likely) continue;
@@ -583,9 +585,9 @@ retry_lookup:
             if ((tva & 3) || tva < safe_va_lo || tva >= safe_va_hi || tkva == kva ||
                 tva == m->stop_pc || tva == m->stop_pc2 || tkva == m->stop_pc || tkva == m->stop_pc2)
                 continue;
-            if (!ahead_queue_has(q, qt, tkva)) q[qt++] = tkva;
+            if (!ahead_queue_has(q, qt, tkva)) q[qt++] = tkva | (free_sure && s->sure);
         }
-        while (qh < qt && nbatch < 1 + ahead_max) {
+        while (qh < qt && (free_sure ? nbatch < 1 + HV_AHEAD_MAX : nbatch < 1 + ahead_max)) {
             if (!hv_translate_batch_has_room(m, &ahead_batch) ||
                 __atomic_load_n(&m->flush_pending, __ATOMIC_RELAXED) ||
                 __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE) != gen ||
@@ -593,6 +595,8 @@ retry_lookup:
                 (uint32_t)__atomic_load_n(&m->nblocks, __ATOMIC_RELAXED) + (uint32_t)nbatch + 1 >= m->max_blocks)
                 break;
             uint64_t tkva = q[qh++];
+            if (free_sure && !(tkva & 1) && ++counted > ahead_max) continue;
+            tkva &= ~1ull;
             uint64_t tva = (uint64_t)((int64_t)tkva + slide);
             int64_t delta = (int64_t)(tva - va);
             uint64_t tpa = (uint64_t)((int64_t)pa + delta);
@@ -637,7 +641,7 @@ retry_lookup:
                 int dup = 0;
                 for (int j2 = 0; j2 < nbatch; j2++)
                     if (batch_blocks[j2].va == nkva) { dup = 1; break; }
-                if (!dup && !ahead_queue_has(q, qt, nkva)) q[qt++] = nkva;
+                if (!dup && !ahead_queue_has(q, qt, nkva)) q[qt++] = nkva | (free_sure && s->sure);
             }
         }
         if (m->stats_interval) {

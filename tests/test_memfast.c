@@ -818,6 +818,122 @@ static void test_hot_words(void) {
     }
 }
 
+/* 14. Random programs: branches, memory and faults mixed, a block for every few instructions (as plain as the translator
+   can) against joined ones, their checks shared across the branches (HV_SUPERBLOCKS, HV_JOIN). Pages end near the
+   bases, one may be read-only and one missing; a fault's syndrome, address and place go into x20 and the instruction
+   is skipped. TMF_N programs, from TMF_SEED on. */
+static uint64_t g_rnd;
+static uint32_t rnd(uint32_t n) {
+    g_rnd ^= g_rnd << 13, g_rnd ^= g_rnd >> 7, g_rnd ^= g_rnd << 17;
+    return (uint32_t)((g_rnd * 0x2545f4914f6cdd1dull) >> 33) % n;
+}
+static uint32_t random_program(uint32_t *c, int *pages) {
+    static const uint8_t data[] = {0, 2, 3, 4, 5, 7, 8, 10, 11, 12, 13, 14, 15, 27, 30, 18}, bases[] = {1, 9, 6, 28, 31}; /* 1, 9 and 31 (SP) share checks, the others are kept in memory */
+    static const uint64_t ends[] = {DATA_VA + 0x3fc0, DATA2_VA, DATA2_VA + 0x3fd0, DATA3_VA + 0x40, DATA_VA + 0x800, DATA2_VA + 0x1008, SP_VA + 0x100};
+#define D data[rnd(sizeof data)]
+    uint32_t i = 0, len = 20 + rnd(130);
+    c[i++] = movz_x(19, (uint16_t)(3 + rnd(12)), 0);
+    c[i++] = movz_x(20, 0, 0);
+    uint32_t top = i;
+    for (int b = 0; b < 4; b++) i = emit_mov64(c, i, bases[b], ends[rnd(7)] + rnd(8) * (rnd(3) ? 8 : 1));
+    uint32_t end = i + len;
+    while (i < end) {
+        int n = bases[rnd(3) ? rnd(2) : rnd(5)], a = D, b = D;
+        uint32_t k = rnd(100), sz = rnd(4), off = rnd(12) << sz, w;
+        while (b == a) b = D;
+        if (k < 26) w = ldr_imm((int)sz, a, n, off);
+        else if (k < 40) w = str_imm((int)sz, a, n, off);
+        else if (k < 46) w = ldp_x(a, b, n, (int)rnd(9) * 8 - 16);
+        else if (k < 50) w = stp_x(a, b, n, (int)rnd(9) * 8 - 16);
+        else if (k < 52) w = ldr_post((int)sz, a, n, (int)rnd(32) - 16);
+        else if (k < 54) w = str_pre((int)sz, a, n, (int)rnd(32) - 16);
+        else if (k < 57) w = add_imm(bases[rnd(4)], n, rnd(40)); /* a copy of a base, or a base moved on */
+        else if (k < 58) w = 0xd1000000u | rnd(40) << 10 | (uint32_t)n << 5 | (uint32_t)n; /* sub */
+        else if (k < 78) { /* a jump ahead */
+            uint32_t by = 1 + rnd(rnd(3) ? 6 : 24), op = rnd(10);
+            if (i + by > end) by = end - i;
+            if (op < 4) w = 0x54000000u | by << 5 | rnd(14);
+            else if (op < 7) w = (rnd(2) ? 0x34000000u : 0xb4000000u) | rnd(2) << 24 | by << 5 | (uint32_t)a;
+            else if (op < 9) w = 0x36000000u | rnd(2) << 24 | rnd(32) << 19 | by << 5 | (uint32_t)a;
+            else w = 0x14000000u | by;
+        } else if (k < 86) w = 0xeb00001fu | (uint32_t)a << 16 | (uint32_t)b << 5;                         /* cmp */
+        else if (k < 90) w = 0xab000000u | (uint32_t)D << 16 | (uint32_t)b << 5 | (uint32_t)a;              /* adds */
+        else if (k < 93) w = 0xca000000u | (uint32_t)D << 16 | rnd(64) << 10 | (uint32_t)b << 5 | (uint32_t)a; /* eor */
+        else if (k < 96) w = 0x9a800000u | (uint32_t)D << 16 | rnd(14) << 12 | (uint32_t)b << 5 | (uint32_t)a; /* csel */
+        else if (k < 98) w = mrs_tpidrro(a);
+        else w = 0x10000000u | rnd(64) << 5 | (uint32_t)a; /* adr */
+        c[i++] = w;
+    }
+    c[i++] = 0xd1000400u | 19u << 5 | 19; /* sub x19, x19, #1 */
+    c[i] = 0xb5000000u | ((top - i) & 0x7ffffu) << 5 | 19, i++; /* cbnz x19, top */
+    c[i++] = nop_i();
+    *pages = (int)rnd(4);
+    return i - 1;
+#undef D
+}
+static void test_join_random(void) {
+    static const struct { int blocks, join, ahead, memfast, cs, tlbt; } mode[] = {
+        {0, 0, 0, 0, 0, 1}, {8, 7, 4, 1, 1, 1}, {8, 7, 0, 1, 1, 1}, {8, 0, 4, 1, 1, 0}, {3, 5, 2, 1, 0, 1}, {8, 15, 1, 0, 1, 1}};
+    static const uint32_t fault[] = {0xd5384030 /* mrs x16, elr_el1 */, 0xd5386011 /* mrs x17, far_el1 */, 0x8b141694 /* add x20, x20, x20, lsl #5 */,
+                                     0x8b100294 /* add x20, x20, x16 */, 0xca118e94 /* eor x20, x20, x17, lsl #35 */, 0x8b110294 /* add x20, x20, x17 */,
+                                     0xd5385211 /* mrs x17, esr_el1 */, 0xca115294 /* eor x20, x20, x17, lsl #20 */, 0x91001210 /* add x16, x16, #4 */,
+                                     0xd5184030 /* msr elr_el1, x16 */, 0xd69f03e0 /* eret */};
+    static Snapshot ref, got;
+    uint32_t n = getenv("TMF_N") ? (uint32_t)atoi(getenv("TMF_N")) : 400, first = getenv("TMF_SEED") ? (uint32_t)atoi(getenv("TMF_SEED")) : 1;
+    int blocks0 = hv_knob[HV_K_SUPERBLOCKS], join0 = hv_knob[HV_K_JOIN], groups0;
+    uint64_t faults = 0;
+    for (uint32_t seed = first; seed < first + n; seed++) {
+        static uint32_t prog[512];
+        int pages;
+        g_rnd = seed * 0x9e3779b97f4a7c15ull | 1;
+        uint32_t len = random_program(prog, &pages);
+        for (uint32_t q = 0; q < sizeof mode / sizeof *mode; q++) {
+            set_mode(mode[q].memfast, mode[q].cs, mode[q].tlbt);
+            groups0 = hv_knob[HV_K_GROUPS];
+            hv_knob[HV_K_GROUPS] = q != 0;
+            hv_knob[HV_K_SUPERBLOCKS] = mode[q].blocks, hv_knob[HV_K_JOIN] = mode[q].join, hv_knob[HV_K_AHEAD] = mode[q].ahead;
+            g_m->ncpus = 1, g_m->big_lock_on = 0, g_m->trace = 0, g_m->log = 0, g_mmio_n = 0;
+            g_m->stop_pc = CODE_VA + 4ull * len;
+            build_tables();
+            /* Not in a line in RAM, so that an access with another page's addend goes wrong. */
+            map_16k(g_r0, DATA2_VA, DATA3_PA, AP(pages & 1 ? 2 : 0)); /* read-only */
+            map_16k(g_r0, DATA3_VA, DATA2_PA, AP(0));
+            if (pages & 2) *map_16k(g_r0, DATA3_VA, DATA2_PA, AP(0)) = 0;
+            memcpy(ram_w(CODE_PA), prog, (len + 1) * 4);
+            memcpy(ram_w(CODE2_PA + 0x200), fault, sizeof fault);
+            if (seed % 4) g_m->ram[0].page_gen[(CODE_PA - RAM_PA) / PG16]++; /* else: with what was seen of the last program's branches */
+            hv_cpu_reset_index(g_cpu0, g_m, 0);
+            seed_regs(g_cpu0, seed), seed_data(seed);
+            memset(ram_ptr(SP_PA), (int)seed, PG16);
+            g_cpu0->pc = CODE_VA, g_cpu0->sp = SP_VA + 0x2000;
+            setup_cpu_mmu(g_cpu0, 1);
+            g_cpu0->vbar_el1 = CODE2_VA;
+            Snapshot *to = q ? &got : &ref;
+            to->rc = (uint32_t)hv_run(g_cpu0);
+            to->cpu = *g_cpu0;
+            memcpy(to->data, ram_ptr(DATA_PA), sizeof to->data);
+            hv_knob[HV_K_GROUPS] = groups0;
+            if (!q) {
+                faults += ref.cpu.x[20] != 0;
+                check_eq("random program stops at its end", ref.cpu.pc, g_m->stop_pc);
+                continue;
+            }
+            char name[64];
+            int before = g_failures;
+            snprintf(name, sizeof name, "random %u mode %u", seed, q);
+            compare_snap(name, mode[q].cs, mode[q].tlbt, &ref, &got);
+            check_eq(name, got.cpu.pc, ref.cpu.pc);
+            if (g_failures > before && getenv("TMF_DUMP")) {
+                for (uint32_t w = 0; w <= len; w++) printf("%08x\n", prog[w]);
+                exit(1);
+            }
+        }
+        if (g_failures > 60) break;
+    }
+    printf("random programs: %u, %llu with faults\n", n, (unsigned long long)faults);
+    hv_knob[HV_K_SUPERBLOCKS] = blocks0, hv_knob[HV_K_JOIN] = join0;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     g_m = calloc(1, sizeof *g_m);
@@ -845,6 +961,7 @@ int main(void) {
     test_save_load();
     test_el0_and_variants();
     test_hot_words();
+    test_join_random();
 
     printf("test_memfast: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures != 0;

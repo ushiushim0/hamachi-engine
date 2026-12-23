@@ -418,9 +418,17 @@ static int run_scene(const char *path, int warm, int quiet) {
         if (!regs || !mem) bad++;
         if (!k) cold_c = c, cold_ms = ms, cold_i = i;
         else if (c < best_c) best_c = c, best_i = i, best_ms = ms;
-        if (!quiet || !regs || !mem)
+        if (!quiet || !regs || !mem) {
             printf("  %s %s: %7.1f ms %8.1f Mcycles %8.1f Minsns, %s after %llu exceptions, %d blocks, registers %s, memory %s\n", name, k ? "warm" : "cold", ms, c, i,
                    why_name(why), (unsigned long long)nexc, m.nblocks, regs ? "ok" : "DIFFER", mem ? "ok" : "DIFFERS");
+            if (!k) { /* chain slots go with the code: out of them first means exits that never chain */
+                uint64_t sl = 0, sc = 0, w = 0, wc = 0;
+                for (uint32_t q = 0; q < m.nseg; q++) sl += m.seg_nslots[q], sc += m.seg_slots, wc += m.seg_words;
+                for (uint32_t q = 0; q < m.nkseg; q++) sl += m.kseg_nslots[q], sc += m.kseg_slots, wc += m.kseg_words;
+                w = m.seg_used + m.keep_used;
+                printf("  %s: %.1f words a chain slot (%.1f to share)\n", name, (double)w / (double)(sl ? sl : 1), (double)wc / (double)sc);
+            }
+        }
         if (timed_out) break;
     }
     if (best_ms > 1e17) best_c = best_ms = 0;
