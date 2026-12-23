@@ -38,6 +38,9 @@ typedef struct {
 } Head;
 
 static HvMachine m;
+#ifdef HV_STUDY
+static int pass;
+#endif
 static HvCpu *cpus;
 static uint8_t *ram;
 static Head h;
@@ -113,7 +116,7 @@ static void make_machine(int prot) {
     setenv("HV_SWITCH_FLUSH", "3", 0), setenv("HV_SYNC_WAIT", "1", 0), setenv("HV_RANGE_DROP", "256", 0), setenv("HV_KEEP", "28", 0);
     size_t jit = (size_t)(getenv("HV_JIT_MB") ? atoi(getenv("HV_JIT_MB")) : 1280) << 20;
     if (hv_machine_init(&m, jit) != 0) die("no machine");
-    m.chain = 1;
+    m.chain = getenv("HV_SCENE_NOCHAIN") == NULL;
     m.exc_hook = on_exception;
     m.timer_tick = timer_set;
     ram = mmap(NULL, h.ram_size, prot, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
@@ -395,6 +398,9 @@ static int run_scene(const char *path, int warm, int quiet) {
                 hv_invalidate_code(&m, VMAPPLE_MEM + (uint64_t)pg * PG);
             }
         set_cpus(k == 0);
+#ifdef HV_STUDY
+        pass = k; /* regions.c */
+#endif
         if (!k) hv_flush_blocks(&m); /* writes the engine's tables once: a Mac that has run for a while has them all in memory */
         timed_out = 0;
         alarm(12); /* a scene takes less than a second: lost its way */

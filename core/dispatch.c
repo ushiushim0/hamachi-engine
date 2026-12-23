@@ -2314,6 +2314,9 @@ static int run_loop(HvCpu *cpu, int one) {
             return HV_EXIT_UNSUPPORTED;
         }
         hv_code_soon(b->code);
+#ifdef HV_STUDY
+        { extern void hv_study_block(HvCpu *, const HvBlock *); hv_study_block(cpu, b); }
+#endif
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;

@@ -80,9 +80,12 @@ typedef struct {
 #define GROUP_SLOTS 4
 #define GROUP_SPAN 4096   /* bytes one group may cover */
 #define GROUP_INSNS 48    /* and instructions */
+#ifndef JOIN_INSNS
+#define JOIN_INSNS 64     /* no going past a branch beyond these */
+#endif
 typedef struct {
     int32_t lo, hi;       /* bytes touched, relative to the base at the first access */
-    uint8_t store, base, slot, live, need_stash;
+    uint8_t store, base, slot, live, need_stash, passed;
     uint16_t first, last, end;
     uint32_t copy_at;
 } Group;
@@ -122,6 +125,8 @@ typedef struct {
     uint32_t nkind, nops;
     uint8_t kind[HV_MAX_BLOCK_INSNS];
     uint8_t opi[HV_MAX_BLOCK_INSNS];    /* loads and stores: which of ops, plus 1 */
+    uint8_t goes[HV_MAX_BLOCK_INSNS];   /* a conditional branch the block goes on after */
+    int in_copy;                        /* in emit_group_copies */
     uint8_t keeps[HV_MAX_BLOCK_INSNS];  /* insn_preserves_scratch's answer: 4, 1 for keep_a, 2 for keep_u; 0: not asked yet */
     HvMemOp ops[HV_MAX_BLOCK_INSNS];
     uint32_t stolen;                    /* the registers is_stolen says yes to, a bit each */
@@ -152,6 +157,11 @@ typedef struct {
     GAP(9); struct { uint32_t at; uint8_t kind, cold; } tramp_fix[MAX_TRAMP_FIX];
 } Emit;
 
+#ifdef HV_STUDY
+#define CHAINED(m) 1 /* code as if exits were chained, though none is: every block comes by the dispatcher (tests/regions.c) */
+#else
+#define CHAINED(m) ((m)->chain)
+#endif
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
 
 /* ---- encodings ---- */
@@ -521,7 +531,7 @@ static uint64_t cross_addend(Emit *e, uint64_t target) {
     static int off = -1; /* HV_NO_XCHAIN: exits to other pages always look the target up */
     if (off < 0) off = getenv("HV_NO_XCHAIN") != NULL;
     HvCpu *cpu = hv_self;
-    if (off || !cpu || e->no_ijc || !e->m->chain) return 0;
+    if (off || !cpu || e->no_ijc || !CHAINED(e->m)) return 0;
     /* This CPU's TLB first: an entry there is the mapping now. */
     int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
     const HvTlbEntry *te = hv_tlb_ent(cpu, (target >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
@@ -913,17 +923,16 @@ static void translate_pac(Emit *e, uint32_t insn) {
     if (opcode >= 16 || (opcode & 4)) put_strip(e, rd); /* XPAC*, AUT* */
 }
 
-/* HV_SUPERBLOCKS=1: a conditional branch does not end its block; the block goes
-   on with the instruction after it (the taken side leaves out of line). */
-static int superblocks(void) {
-    return hv_knob[HV_K_SUPERBLOCKS];
+/* HV_SUPERBLOCKS=n: a block goes on past up to n conditional branches (the taken side leaves out of line), and its groups
+   with it. Compilers put the likely side after the branch, but for one that goes back: that is a loop's, where the block ends.
+   plan_groups decides (goes), so that groups and translation agree. */
+static int goes_past(const Emit *e, uint32_t insn, uint64_t pc, uint32_t i, uint32_t passed) {
+    if (passed >= (uint32_t)hv_knob[HV_K_SUPERBLOCKS] || i + 1 >= JOIN_INSNS || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page) return 0;
+    if ((insn & 0xff000000) == 0x54000000) return (insn & 0xf) < 14 && !((insn >> 23) & 1);
+    if ((insn & 0x7e000000) == 0x34000000) return !((insn >> 23) & 1);
+    return (insn & 0x7e000000) == 0x36000000 && !((insn >> 18) & 1);
 }
-
-/* The block may go on past a conditional branch at pc: the next instruction is
-   in the same page and the block is not long already. */
-static int go_on(Emit *e, uint64_t pc) {
-    return ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page && e->cur_i + 1 < 48;
-}
+static int go_on(const Emit *e) { return e->in_copy || (e->cur_i < e->nkind && e->goes[e->cur_i]); }
 
 /* Calls and returns the way the host's CPU can predict them. It keeps a stack of return
    addresses of its own, filled by its BL and used by its RET, and those are right nearly
@@ -1071,7 +1080,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) put_hoisted_check(e, 0x54000000u | cond, target, pc);
         put(e, 0x54000000u | cond);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (go_on(e)) return 0;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1085,7 +1094,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
         if (hoist) put_hoisted_check(e, bare, target, pc);
         put(e, bare);
         put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .plain = (uint8_t)(hoist ? 2 : 1)});
-        if (superblocks() && go_on(e, pc)) return 0;
+        if (go_on(e)) return 0;
         put_branch_exit(e, pc + 4, 1);
         return 1;
     }
@@ -1095,7 +1104,7 @@ static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
     put(e, (bare & ~0x1fu) | s);
     put_ool(e, (Ool){.kind = OOL_EXIT, .pc = target, .nrestore = 1, .restore = {s}, .plain = 1});
     unspill(e, &s, 1);
-    if (superblocks() && go_on(e, pc)) return 0;
+    if (go_on(e)) return 0;
     put_branch_exit(e, pc + 4, 1);
     return 1;
 }
@@ -2150,6 +2159,11 @@ static void insn_preserves(const Emit *e, HvInsnKind k, uint32_t insn, int *keep
         }
         return;
     }
+    if (k == HV_INSN_BRANCH) { /* one the block goes past: a stand-in for CBZ's and TBZ's register is all it takes */
+        *keep_a = 1;
+        *keep_u = (insn & 0xff000000) == 0x54000000 || !is_stolen(e, (int)(insn & 31));
+        return;
+    }
     if (k == HV_INSN_SYSREG && is_pure_inline_mrs(e, insn)) {
         int rt = (int)(insn & 31);
         *keep_a = 1;
@@ -2543,6 +2557,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     if (e->nogroup || e->slow_mem) return;
     int cur[32];
     int64_t delta[32];
+    uint32_t passed = 0;
     for (int r = 0; r < 32; r++) cur[r] = -1, delta[r] = 0;
 #define KILL(r) (cur[(r) & 31] = -1)
     for (uint32_t i = 0; i < max && i < HV_MAX_BLOCK_INSNS; i++) {
@@ -2550,7 +2565,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
         e->plan_read = i + 1;
         if (i > 0 && (va + 4ull * i == e->m->stop_pc || va + 4ull * i == e->m->stop_pc2)) break;
         HvInsnKind kind = hv_kind(insn);
-        e->kind[i] = (uint8_t)kind, e->opi[i] = 0, e->keeps[i] = 0, e->gid[i] = -1;
+        e->kind[i] = (uint8_t)kind, e->opi[i] = 0, e->keeps[i] = 0, e->gid[i] = -1, e->goes[i] = 0;
         e->nkind = i + 1;
         if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) break;
         if (kind == HV_INSN_COPY) {
@@ -2614,6 +2629,10 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             if (rt != 31) KILL(rt);
             continue;
         }
+        if (kind == HV_INSN_BRANCH && goes_past(e, insn, va + 4ull * i, i, passed)) {
+            e->goes[i] = 1, passed++;
+            continue;
+        }
         if (kind != HV_INSN_MEMORY) break;
         if (hv_mem_decode(insn, &e->ops[e->nops]) != 0) break;
         const HvMemOp op = e->ops[e->nops];
@@ -2622,6 +2641,8 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
             int b = op.rn;
             int64_t off = delta[b] + (op.mode == HV_ADDR_POST ? 0 : op.imm);
             Group *g = cur[b] >= 0 ? &e->grp[cur[b]] : NULL;
+            /* A store that may never run does not make the reads before it ask for a writable page. */
+            if (g && op.store && !g->store && g->passed != passed) g = NULL;
             if (g) {
                 int64_t lo = off < g->lo ? off : g->lo, hi = off + op.bytes > g->hi ? off + op.bytes : g->hi;
                 if (hi - lo > GROUP_SPAN || i - g->first > GROUP_INSNS) g = NULL;
@@ -2634,7 +2655,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
                 cur[b] = (int)e->ngrp;
                 delta[b] = 0;
                 off = op.mode == HV_ADDR_POST ? 0 : op.imm;
-                e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes), .store = op.store,
+                e->grp[e->ngrp++] = (Group){.lo = (int32_t)off, .hi = (int32_t)(off + op.bytes),   .store = op.store, .passed = (uint8_t)passed,
                                             .base = (uint8_t)b, .first = (uint16_t)i, .last = (uint16_t)i};
                 e->gid[i] = (int8_t)cur[b], e->grole[i] = 1, e->goff[i] = (int32_t)off;
             } else if (!g) {
@@ -2708,6 +2729,7 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
 /* After the block: each live group's plain copy in the cold buffer. Returns -1 if they do not fit. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
+    e->in_copy = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
         Group *g = &e->grp[k];
         if (!g->live || g->first >= ntrans) continue;
@@ -2748,7 +2770,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flags = b->flags;
     e->slow_mem = m->slow_mem || hv_knob[HV_K_PREDSTAT]; /* HV_PREDSTAT (measuring): every access through hv_mem_emulate */
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
-    e->no_ijc = !m->chain;
+    e->no_ijc = !CHAINED(m);
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
@@ -2761,6 +2783,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->keep = (int)b->keep;
     e->cold_small = hv_cold_small;
     e->ncsites = e->ncs_fix = e->ntramp_fix = 0;
+    e->in_copy = 0;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -2819,6 +2842,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
     uint32_t inline_words = e->n;
+#ifdef HV_STUDY
+    b->study_words = inline_words;
+#endif
     cold_on(e);
     if (!e->cold_small && !e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     emit_ool(e);
@@ -3458,3 +3484,27 @@ int hv_translate_block(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t 
     if (hv_translate_emit(m, b, code, avail) != 0) return -1;
     return hv_translate_place(m, b);
 }
+
+#ifdef HV_STUDY
+/* tests/regions.c: how many TLB checks these instructions take. whole: a joined path, planned again after what ends the
+   groups; else as a block is translated now. check[i]: instruction i makes one. */
+uint32_t hv_study_checks(const HvBlock *like, const uint32_t *code, uint32_t n, int whole, uint8_t *check) {
+    Emit *e = &E;
+    e->flags = like->flags, e->nogroup = 0, e->slow_mem = 0, e->memfast = hv_memfast;
+    e->stolen = STOLEN_MASK | (e->memfast ? 1u << 27 : 0), e->lack = hv_host_missing();
+    uint32_t total = 0;
+    for (uint32_t at = 0; at < n;) {
+        plan_groups(e, code + at, n - at, 0x100000000ull);
+        uint32_t k = e->nkind ? e->nkind : 1;
+        for (uint32_t i = 0; at + i < n && (i < k || !whole); i++) {
+            HvInsnKind kind = hv_kind(code[at + i]);
+            int c = kind == HV_INSN_MEMORY || kind == HV_INSN_LOAD_LITERAL;
+            if (c && i < e->nkind && e->gid[i] >= 0 && e->grp[e->gid[i]].live && e->grole[i] == 2) c = 0;
+            if (check) check[at + i] = (uint8_t)c;
+            total += (uint32_t)c;
+        }
+        at = whole ? at + k : n;
+    }
+    return total;
+}
+#endif

@@ -71,8 +71,13 @@ typedef struct HvBlock {
     uint8_t keep;        /* in the keep area: only its own segments' turn drops it (hv_flush_keep_segment) */
     uint8_t ahead;       /* translated ahead (HV_AHEAD: 1, HV_WARM: 2), cleared when it is known to run (not all who get to it say so) */
     uint32_t seq;        /* m->code_seq when it was published (its code written and the caches cleaned before) */
+#ifdef HV_STUDY
+    uint32_t study_words;
+} HvBlock;
+#else
 } HvBlock;
 _Static_assert(sizeof(HvBlock) <= 64, "HvBlock grew: millions of them are live");
+#endif
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
 #define HV_BLOCK_FPOFF 2u        /* CPACR_EL1.FPEN traps FP/SIMD at this EL */
