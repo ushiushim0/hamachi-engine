@@ -1055,6 +1055,7 @@ static void *fast_resume(HvCpu *cpu) {
     if (!hv_share_candidate(va, flags)) code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
+        hv_code_soon(code);
         cpu->exit_reason = HV_EXIT_BRANCH;
         if (m->stats_interval) m->stats.fast_resumes++;
     } else if (m->stats_interval) m->stats.fr_fail[4]++;
@@ -2312,6 +2313,7 @@ static int run_loop(HvCpu *cpu, int one) {
             park(cpu);
             return HV_EXIT_UNSUPPORTED;
         }
+        hv_code_soon(b->code);
         /* Remember it for indirect branches (not the tests' stop PC: that must reach us). */
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;

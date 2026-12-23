@@ -430,6 +430,16 @@ static inline HvBlock *hv_block_find(HvMachine *m, uint32_t h, uint64_t va, uint
     return NULL;
 }
 
+/* A block about to run whose code is likely out of the caches (a process not run for a while, a target not met lately):
+   fetched while the engine still has something else to wait for. Half the time in translated code is waiting for
+   instructions, and what an indirect branch that missed its cache costs is this, not the lookup (one made a third
+   cheaper gained nothing). The block's own lines and the next ones, where what it goes on to mostly is (translated
+   right after it): 3 lines gain nothing, 6 to 16 the same. */
+#define HV_SOON_LINES 8
+static inline void hv_code_soon(const uint32_t *code) {
+    for (int i = 0; i < HV_SOON_LINES; i++) __asm__ volatile("prfm plil1keep, [%0]" ::"r"((const uint8_t *)code + 64 * i));
+}
+
 static inline void hv_note_ahead_used(HvMachine *m, HvBlock *b) {
     if (__atomic_load_n(&b->ahead, __ATOMIC_RELAXED)) { /* always kept: hv_warm_save wants to know what ran */
         if (__atomic_exchange_n(&b->ahead, 0, __ATOMIC_RELAXED) && m->stats_interval)
