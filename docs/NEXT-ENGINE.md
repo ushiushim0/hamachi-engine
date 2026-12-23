@@ -371,6 +371,21 @@ the ends of a page, a read-only page, a missing one, a handler that hashes every
 plain ones: 3,400 programs, half of them with faults. Two errors planted on purpose were found by it. (Its first version could not
 have: its pages lay in a line in RAM, so another page's addend was right too, and its favourite bases were x6 and x28, which never share a check.)
 
+**A whole Mac** (lcyc.sh, old new new old from one kept desktop, 38-40 C at the start):
+
+| | first opening, s | Gcyc | G instructions | second, s | Gcyc | G instructions |
+|---|---|---|---|---|---|---|
+| before | 18.0, 18.8 | 191.1, 190.3 | 291.7, 290.8 | 14.8, 16.6 | 148.3, 163.3 | 282.9, 311.1 |
+| after | 17.7, 17.2 | 179.4, 185.6 | 280.0, 284.3 | 13.8, 16.4 | 144.0, 146.4 | 276.7, 279.9 |
+
+First opening: 3.1 % fewer instructions, 4.3 % fewer cycles, 2.4 % at one clock. In the second one "before" had 10 % more instructions in one
+run (something of macOS's own), so it says nothing. In line with the scenes, and too few runs for more than that.
+
+Code the Mac writes itself: 450 calls of functions made hot in three jsc at once, some thrown away and compiled again, give the same as
+its interpreter and as another machine's V8; a 60 pictures a second film in Safari ran at 57-58 /s after 50 s. **Not ours**: reports named
+ExcUserFault_nsattributedstringagent (EXC_GUARD, LIBSYSTEM 5) turn up when Safari opens. That is os_log_fault in ISIconManager's init when its
+XPC call fails; 4 of 8 openings with the engine before this, 3 of 8 with it.
+
 **Cycles go with the clock** (a wait for memory is more of them at 4.4 than at 3.8 GHz: 6 % in the web scene). Comparisons now fit
 cycles = variant + slope * clock, one slope a scene; that brought the error of 3-4 runs from 2-3 % down to 0.3 %. Two scenes at once on the two fast
 cores take half the time and have three times the error.
