@@ -711,6 +711,29 @@ static void list_decoders(HvVirtioVt *d, const Msg *m) {
     finish(d, &w);
 }
 
+/* What VTCopyHEVCDecoderCapabilitiesDictionary and its like say: a page that asks whether this Mac plays HEVC gets its
+   answer from here. Only what can_take() takes; levels up to 5.1, which is 4K at 60. */
+static void capabilities(HvVirtioVt *d, const Msg *m) {
+    uint32_t f = (uint32_t)number(m, FCC(',', 'c', 'o', 'd'), 0);
+    int hevc = f == FCC('h', 'v', 'c', '1'), level = hevc ? 153 : f == FCC('a', 'v', '0', '1') ? 13 : 51;
+    if ((!hevc && f != FCC('a', 'v', '0', '1') && f != FCC('v', 'p', '0', '9')) || !hv_vt_codec_supported(f)) {
+        answer_err(d, m, E_FORMAT);
+        return;
+    }
+    char dict[1024];
+    snprintf(dict, sizeof dict,
+             "<dict><key>VTSupportedProfiles</key><array><integer>%d</integer></array><key>VTPerProfileSupport</key><dict><key>%d</key>"
+             "<dict><key>VTIsHardwareAccelerated</key><true/><key>VTMaxDecodeLevel</key><integer>%d</integer><key>VTMaxPlaybackLevel</key>"
+             "<integer>%d</integer>%s</dict></dict></dict>", hevc, hevc, level, level,
+             hevc ? "" : "<key>VTColorDepth</key><array><string>08</string></array><key>VTChromaSubsampling</key><array><string>110</string>"
+                         "<string>111</string><string>112</string></array>");
+    Writer w;
+    answer(&w, m);
+    add_plist(&w, FCC(',', 'd', 'c', 'a'), dict);
+    add32(&w, FCC(',', 'v', 'e', 'r'), "=u32", PROTOCOL);
+    finish(d, &w);
+}
+
 static void message(HvVirtioVt *d, Msg *m) {
     char s[5];
     if (d->log > 1 || (d->log && m->type != FCC('d', 'f', 'r', 'm') && !(m->flags & F_GUEST_SAYS)))
@@ -734,6 +757,7 @@ static void message(HvVirtioVt *d, Msg *m) {
         finish(d, &w);
         break;
     }
+    case FCC('d', 'c', 'a', 'p'): capabilities(d, m); break;
     case FCC('+', 'd', 'e', 'c'): {
         int err = new_session(d, m);
         Writer w;

@@ -311,6 +311,13 @@ int main(void) {
     begin(FCC('e', 'n', 'c', 's'), ASK, 9, 101, 0), send(), hear(FCC('e', 'n', 'c', 's'), HOST_SAYS);
     check("no encoders", get(FCC(',', 'e', 'n', 'c'), &n) != NULL, 1);
 
+    begin(FCC('d', 'c', 'a', 'p'), ASK, 9, 102, 0), value(FCC(',', 'c', 'o', 'd'), "=s32", FCC('a', 'v', '0', '1')), send(), hear(FCC('d', 'c', 'a', 'p'), HOST_SAYS);
+    list = get(FCC(',', 'd', 'c', 'a'), &n), memset(text, 0, sizeof text);
+    if (list && n < sizeof text) memcpy(text, list, n);
+    check("what AV1 it takes", strstr(text, "<key>VTPerProfileSupport</key><dict><key>0</key>") && strstr(text, "</dict></dict></dict>"), 1);
+    begin(FCC('d', 'c', 'a', 'p'), ASK, 9, 103, 0), value(FCC(',', 'c', 'o', 'd'), "=s32", FCC('h', 'v', 'c', '1')), send(), hear(FCC('d', 'c', 'a', 'p'), HOST_SAYS);
+    check("none of a kind we lack", val(ERR) != 0, 1);
+
     /* one decoder */
     create(1, FCC('a', 'p', '4', 'h')), check("a kind we lack is refused", val(ERR) != 0, 1);
     create(1, FCC('a', 'v', 'c', '1')), check("a decoder", val(ERR), 0);
