@@ -60,8 +60,9 @@ those parts, and to confirm a gain the quick test found.
 
 How far to trust it (Fold7, 2026-12-23; scenes: apps opening, YouTube loading, a film playing, the calm desktop):
 - The same engine twice: cycles within 1 %, instructions within 0.1 %. (A whole Mac: 2-3 %, 2.5 minutes a condition.)
-- They reach 75 % of the lines of translate.c, 82 % of mmu.c, 76 % of memop.c; `build/cov` with clang's coverage shows
-  which. Not reached: IC IVAU from a JIT, kept translations, most of the rarer system registers.
+- They reach 75 % of the lines of translate.c, 82 % of mmu.c, 76 % of memop.c (clang's coverage: build scene with
+  `B=build/cov CC="<clang> -fprofile-instr-generate -fcoverage-mapping"`). Not reached: IC IVAU from a JIT, kept
+  translations, most of the rarer system registers.
 - Six engines broken on purpose where scenes go (TLBI by page and by range, SPSR, DC ZVA, sign extension, writes to
   code pages): all six noticed. Three broken where they do not go were not: the engine's own tests are for those.
 - A scene has about 350,000 blocks, a Mac after a login up to 8.4 million. What pays only with many of them (large
