@@ -332,6 +332,48 @@ group of three 15 %, a disturbance). So about 1 % is what it is worth, and it st
 
 **Changes of 1-3 % are below what a whole Mac shows in eight runs.** Four copies of a scene at once take a minute and show 0.5 %.
 
+## Blocks that go on past conditional branches (HV_SUPERBLOCKS=8, HV_JOIN=7, 2026-12-23)
+
+A block was 4.9 guest instructions long on average as it ran, 70 % of them ended in a conditional branch, and every one checked the TLB
+anew for the same few base registers. Now:
+
+- A block goes on past up to 8 conditional branches (goes_past): the taken side leaves out of line, as ever. Not past one that goes back,
+  which is a loop's. **The groups of accesses that share a TLB check go on with it** (plan_groups decides, translation follows `goes`).
+  A store after a branch does not join reads before it: they would ask for a writable page on its behalf.
+- It ends where another path of the page comes in (page_labels: the targets of the page's B, B.cond, CBZ, TBZ, looked for in the 128
+  instructions around the block's and those before and after them, 16 at a time). Without that the same code is made once for each way into it.
+- A block made ahead for the one just before it takes the place of that one's last jump, when nothing lies between.
+
+What each does, cycles in the scenes app and web against 2a34c0b (first, again; +- 0.3):
+
+| | first | again |
+|---|---|---|
+| past 1, 3, 8 branches, groups with it | +1 to +2 % | -0.2 to +0.3 %, though 4 % fewer instructions |
+| and an end at labels, next block in place of the jump (3 branches) | +3.7 % | -3.0 % |
+| 8 branches instead of 3 | the same | the same to -1 % |
+| that, with the compiler's profile renewed | app +0.8, web +2.0, film +2.0, desk +0.4 % | app -3.4, web -2.6, film -2.9, desk -3.8 % |
+| that, the labels looked for without branches (**kept**) | app +0.2, web +1.0, film +1.7, desk -1.2 % | **app -3.3, web -2.5, film -3.0, desk -3.6 %** |
+| no end at labels, only no going past them (HV_JOIN=5), against the kept | +3.9 % | +2.0 % |
+| HV_JOIN=15 (what surely follows does not count as ahead) with HV_AHEAD=2, against the kept | +0.6 % | -0.4 % |
+| HV_FALLTHRU=1 on top | -0.1 % | +0.2 % |
+
+22 % fewer blocks, 23.4 instead of 21.7 words of code to a chain slot. The old HV_SUPERBLOCKS (no shared checks, no labels) was 3 %
+slower. The model in tests/regions.c had promised 7 % fewer words and got 3.5 %: labels end most of what it joined.
+
+In translated code: 12 % fewer branches, 5 % fewer L1I refills, 8 % less waiting for instructions, no more mispredictions. The translator
+mispredicted 36 % more: a third of that went when the search for labels lost its branches; the rest is loops over a block's exits, now 1 to 9.
+
+HV_AHEAD=0 gives another 2 % again and costs 7 % first: what is made ahead and never runs lies between what does. Not taken.
+
+**Correct?** The 13 tests; the scenes end with the same registers and memory; and random programs (test_memfast: branches ahead, accesses at
+the ends of a page, a read-only page, a missing one, a handler that hashes every fault) give the same with joined blocks as with
+plain ones: 3,400 programs, half of them with faults. Two errors planted on purpose were found by it. (Its first version could not
+have: its pages lay in a line in RAM, so another page's addend was right too, and its favourite bases were x6 and x28, which never share a check.)
+
+**Cycles go with the clock** (a wait for memory is more of them at 4.4 than at 3.8 GHz: 6 % in the web scene). Comparisons now fit
+cycles = variant + slope * clock, one slope a scene; that brought the error of 3-4 runs from 2-3 % down to 0.3 %. Two scenes at once on the two fast
+cores take half the time and have three times the error.
+
 ## What the time goes to, and what did not help (2026-12-22)
 
 The measure since 12-22: `rb.sh`, two rounds of four apps from one kept desktop, seconds of each round; the same build gives 25.7 and 27.1 s (both rounds), so less than
@@ -347,7 +389,7 @@ A quarter of it is in 323 blocks, half in 2,266, three quarters in 9,325: flat.
 |---|---|---|
 | defaults | 25.7, 27.1 | 335-345 Gcyc |
 | HV_FALLTHRU=1 (a chained exit to the very next word is a NOP) | 27.8, 26.9 | no gain; 10-14 % of exits |
-| HV_SUPERBLOCKS=1 (a block goes on past a conditional branch) | 29.2, 27.8 | slower: L1I misses 6.3 -> 7.4 per 1,000 |
+| HV_SUPERBLOCKS=1 (a block goes on past a conditional branch) | 29.2, 27.8 | slower: L1I misses 6.3 -> 7.4 per 1,000 (as it was then: see "Blocks that go on") |
 | both | 27.7, 26.6 | no gain |
 | HV_ITOUCH (a block prefetches its own line as data) | no difference | |
 | a list of what ran, all translated before the guest runs | 29.6 | slower: the code in use lies among all that ever ran |

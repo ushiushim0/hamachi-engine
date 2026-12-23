@@ -939,20 +939,25 @@ typedef struct { const uint32_t *page; uint32_t gen, parts; uint64_t bit[64]; } 
 #define NLABELS 512
 static __thread Labels labels_of[NLABELS];
 static void labels_part(Labels *l, const uint32_t *page, uint32_t part) {
-    const uint32_t *p = page + part * LABEL_PART, *end = p + LABEL_PART;
-    for (; p < end; p += 16) {
-        /* The top bytes of 16 instructions: 000101xx B, x01101xx CBZ and TBZ, 54 B.cond. */
-        uint8x16_t t = vld4q_u8((const uint8_t *)p).val[3];
-        uint8x16_t is = vorrq_u8(vorrq_u8(vceqq_u8(vandq_u8(t, vdupq_n_u8(0xfc)), vdupq_n_u8(0x14)),
-                                          vceqq_u8(vandq_u8(t, vdupq_n_u8(0x7c)), vdupq_n_u8(0x34))),
-                                 vceqq_u8(t, vdupq_n_u8(0x54)));
-        uint64_t m = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(is), 4)), 0) & 0x1111111111111111ull;
-        for (; m; m &= m - 1) {
-            const uint32_t *at = p + (__builtin_ctzll(m) >> 2);
-            uint32_t w = *at;
-            int32_t to = (w >> 26) == 5 ? (int32_t)(w << 6) >> 6 : (w & 0x7e000000) == 0x36000000 ? (int32_t)(w << 13) >> 18 : (int32_t)(w << 8) >> 13;
-            to += (int32_t)(at - page);
-            if ((uint32_t)to < 4096) l->bit[to >> 6] |= 1ull << (to & 63);
+    /* Few branches of its own to mispredict: a bit for each of 64 instructions, then those of them that are jumps in one loop.
+       By an instruction's bits 25-30, how far left and right to shift for its offset. */
+    static const uint8_t left[64] = {[0x0a] = 6, [0x0b] = 6, [0x1a] = 8, [0x1b] = 13, [0x2a] = 8};
+    static const uint8_t right[64] = {[0x0a] = 6, [0x0b] = 6, [0x1a] = 13, [0x1b] = 18, [0x2a] = 13};
+    const uint8x16_t weigh = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
+    for (uint32_t at = part * LABEL_PART; at < (part + 1) * LABEL_PART; at += 64) {
+        uint8x16_t is[4];
+        for (int k = 0; k < 4; k++) {
+            /* The top bytes of 16 instructions: 000101xx B, x01101xx CBZ and TBZ, 54 B.cond. */
+            uint8x16_t t = vld4q_u8((const uint8_t *)(page + at + k * 16)).val[3];
+            is[k] = vandq_u8(weigh, vorrq_u8(vorrq_u8(vceqq_u8(vandq_u8(t, vdupq_n_u8(0xfc)), vdupq_n_u8(0x14)),
+                                                      vceqq_u8(vandq_u8(t, vdupq_n_u8(0x7c)), vdupq_n_u8(0x34))),
+                                             vceqq_u8(t, vdupq_n_u8(0x54))));
+        }
+        uint8x16_t m2 = vpaddq_u8(vpaddq_u8(is[0], is[1]), vpaddq_u8(is[2], is[3]));
+        for (uint64_t m = vgetq_lane_u64(vreinterpretq_u64_u8(vpaddq_u8(m2, m2)), 0); m; m &= m - 1) {
+            uint32_t n = at + (uint32_t)__builtin_ctzll(m), w = page[n], k = w >> 25 & 63;
+            uint32_t to = n + (uint32_t)((int32_t)(w << left[k]) >> right[k]);
+            l->bit[to >> 6 & 63] |= (uint64_t)(to < 4096) << (to & 63);
         }
     }
     l->parts |= 1u << part;
@@ -975,9 +980,9 @@ static int is_label(const Emit *e, uint64_t pc) {
 static int goes_past(const Emit *e, uint32_t insn, uint64_t pc, uint32_t i, uint32_t passed) {
     if ((hv_knob[HV_K_JOIN] & 1) && is_label(e, pc + 4)) return 0;
     if (passed >= (uint32_t)hv_knob[HV_K_SUPERBLOCKS] || i + 1 >= JOIN_INSNS || ((pc + 4) & ~((1ull << HV_TLB_PAGE_BITS) - 1)) != e->page) return 0;
-    if ((insn & 0xff000000) == 0x54000000) return (insn & 0xf) < 14 && !((insn >> 23) & 1);
-    if ((insn & 0x7e000000) == 0x34000000) return !((insn >> 23) & 1);
-    return (insn & 0x7e000000) == 0x36000000 && !((insn >> 18) & 1);
+    int bc = (insn & 0xff000000) == 0x54000000, cb = (insn & 0x7e000000) == 0x34000000, tb = (insn & 0x7e000000) == 0x36000000;
+    int back = (int)(insn >> (tb ? 18 : 23) & 1);
+    return ((bc & ((insn & 0xf) < 14)) | cb | tb) & !back;
 }
 static int go_on(const Emit *e) { return e->in_copy || (e->cur_i < e->nkind && e->goes[e->cur_i]); }
 
