@@ -289,6 +289,49 @@ hv_ijc_fill, ijc_resolve, ijc_note_page, ijc_clear_page: 8 % of everything), a f
 switches: 5 %), an eighth translation. And half of all cycles wait for instructions (raw-stall-frontend 50 %).
 **A scene's "first run" is mostly translation: weigh its gain by 3 % here, the "again" column says more about a real Mac.**
 
+## Indirect branches that miss their cache (2026-12-23)
+
+8 % of everything on a whole Mac while apps open: hv_ijc_resolve 4.7 %, hv_xjump_thunk 1.4 %, the rest around them. At the
+busiest 282 K such misses a second, 250 K of them into the shared region, and 16.8 K process switches a second. What a miss
+puts its entry over: another live process's 63 %, a dead one's 31 %, its own 5 %, nothing 2 %. So it is the many processes that
+share the cache, not its size for one of them.
+
+**The lookup is not what a miss costs. The wait for the target's code is.** Four scenes and pairs of them, "again" column:
+
+| | cycles |
+|---|---|
+| a lookup a third cheaper (branch-free fill; block, generation and page note in one 32-byte entry a target; all of it prefetched at once) | -0.2 to +0.5 % |
+| that, and 3 lines of the target's code prefetched | -1.3 % |
+| that, and 6, 8, 10, 16 lines | -1.8, -1.6, -2.2, -1.5 % |
+| the old lookup and 8 lines, also where an exception returns and where the dispatcher looks up (**kept**, hv_code_soon) | -1.6 % |
+| the cheaper lookup and the same | -1.7 %; with a neighbour core reading 32 MB at random 0.6 +- 0.9 % better than the line above |
+
+The cheaper lookup was 2 MB a CPU and a second way through the ijc_seq protocol for nothing that can be measured, so it is out.
+Kept, with a new profile, all four scenes: first runs -0.1 %, again **-2.6 %**.
+
+Also without gain: a block that prefetches the block its exit leads to (a word at each block's start, filled in as the exit is
+chained: +2.8 to +3.7 %, of it +2.3 % for the word itself, a NOP); prefetching what a TLB fill reads (page table's result, code_pages,
+whint, the data) and the entries a process switch brings back (-0.4 % against the kept -1.6 %: worse, if anything).
+
+Where the scenes' cycles wait: for instructions 42-44 %, for data 19-23 %; 33-65 M L1I refills, 5-10 M instruction TLB refills and nearly as
+many walks in 6.6-8.9 Gcyc; mispredictions 1.1 % of branches.
+
+**On a whole Mac it cannot be told from nothing** (`lcyc.sh`, 575155a against this, four runs each in the order o n n o n o o n, one
+kept desktop, 38 C at the start; mean and standard error):
+
+| | first opening | Gcyc | second | Gcyc |
+|---|---|---|---|---|
+| before | 17.4 +- 0.4 s | 191.0 +- 3.2 | 15.1 +- 0.5 s | 151.6 +- 2.0 |
+| after | 18.4 +- 0.5 s | 188.0 +- 0.8 | 15.5 +- 0.6 s | 147.9 +- 0.4 |
+
+Cycles 1.5 and 2.4 % fewer, but the very first run had 2.5 GHz and the others 1.9-2.1, and cycles go with the clock (a wait for
+memory is more of them): corrected for that 0 +- 1 % and 2.5 +- 1.5 %. The seconds are, if anything, longer (System Settings 5.4 -> 6.5 s in the
+first round, the other three alike). To see whether the change could be slower after all, **four copies of a scene at once on cores 4-7**, so with the
+clock a full phone gives, wall time, a b b a in turn: YouTube loading 1.3 +- 0.4 % faster (as many cycles fewer), apps opening 1-2 % (one
+group of three 15 %, a disturbance). So about 1 % is what it is worth, and it stays.
+
+**Changes of 1-3 % are below what a whole Mac shows in eight runs.** Four copies of a scene at once take a minute and show 0.5 %.
+
 ## What the time goes to, and what did not help (2026-12-22)
 
 The measure since 12-22: `rb.sh`, two rounds of four apps from one kept desktop, seconds of each round; the same build gives 25.7 and 27.1 s (both rounds), so less than
