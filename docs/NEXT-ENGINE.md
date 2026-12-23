@@ -240,8 +240,34 @@ While YouTube's page opens (2026-12-23, `fah.sh`, resumed desktop, first minute)
 sooner or later and "reached" counts too few; the sums of the pictures shown differ less than two equal runs do (446, 444 with 4; 454 with 1; 422 with 0). No reason to change the 4 for speed.
 Memory is another matter: 1 instead of 4 is about 0.8 million blocks and 200 MB less after a minute. So android/host/balloon_auto.c goes down to 1 while the phone has less than HV_BALLOON_LOW + 600 MB
 available, and back over HV_BALLOON_HIGH; an HV_AHEAD given by hand stays.
+Since 2026-12-23 it follows only a block's sole exit and its fall-through (HvAheadSite.likely), not a taken B.cond: scenes -2.8 % / -3.4 % against following all.
 Next: a list of what was translated, kept per Mac and macOS build and translated again early after a start (boot to the
 wallpaper and the settling of background work), keyed by page contents so an installer or another build just misses.
+
+## Making a translation cheaper (2026-12-23, quick test only so far)
+
+Four scenes, Mcycles, against f4bb330: first runs 4543 -> 3895 (-14.3 %), again 1757 -> 1714 (-2.5 %), same results. In steps:
+
+| | first runs | again |
+|---|---|---|
+| each instruction decoded once (tables by the top 11 bits, plan_groups' findings kept) | **+8 %**, with 7 % fewer instructions | -0.7 % |
+| and the translator's arrays laid out so that they do not clash | -7 % | 0 |
+| and no DSB, ISB after patching a branch (CTR_EL0.IDC and DIC), hv_host_missing inline | -8 to -9 % | -0.6 % |
+| and a profile for the compiler (android/engine.profdata) | -13 % | -1 % |
+| and looking ahead only along sure and fall-through exits | -14 to -15 % | -2.5 to -3.4 % |
+
+- **Count data cache refills, not only instructions** (`simpleperf stat -e raw-l1d-cache-refill:u`). Emit held eleven arrays of
+  16 KB and more end to end, so all began at the same place in the 16 KB that a 96 KB, 6-way cache repeats after. The first
+  lines of each are used for every block. It was at the edge before (15 M refills in the app scene); one more array and it
+  fell over (36-44 M). With a gap before each: 12.4 M. Any new large array in there needs one too (GAP).
+- **A small function on a page of its own is dear**: hv_host_missing, 15 instructions, called once a block, took 6 % of a
+  first run. Oryon keeps instruction translations only in the small instruction TLB, and between two blocks the guest's code
+  goes through it. That is also why the profile helps: the paths taken lie together.
+- What a block costs now: about 1,700 cycles more on a first run than later ones, all in all (2,000 before).
+- The profile belongs to the scenes and to clang's version (NDK r28c). `android/quick.sh profile` after larger changes; a
+  function changed since is simply built without. It is sparse: what scenes never reach is built as usual, not as cold.
+- Plain ThinLTO: +0.4 % / +1.3 %; with the profile -0.7 % more on first runs. Not worth it.
+- Do not run scenes while a Mac runs in the app: 600 MB each, and Android killed the Mac.
 
 ## What the time goes to, and what did not help (2026-12-22)
 
