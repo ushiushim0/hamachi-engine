@@ -363,7 +363,7 @@ int restore_reboot(struct idevicerestore_client_t* client)
 
 	restored_client_free(client->restore->client);
 
-	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, 30000);
+	cond_wait_timeout(&client->device_event_cond, &client->device_event_mutex, HV_SLOW_GUEST_MS);
 	if (client->mode == MODE_RESTORE) {
 		mutex_unlock(&client->device_event_mutex);
 		return -1;

@@ -58,6 +58,9 @@ extern "C" {
 #define MODE_NORMAL   &idevicerestore_modes[_MODE_NORMAL]
 #define MODE_PORTDFU  &idevicerestore_modes[_MODE_PORTDFU]
 
+/* Hamachi: a phone can run the Mac many times slower than the real one: waits for it to go or come back (ms) */
+#define HV_SLOW_GUEST_MS     180000
+
 #define FLAG_QUIT            1
 
 #define CPFM_FLAG_SECURITY_MODE 1 << 0
