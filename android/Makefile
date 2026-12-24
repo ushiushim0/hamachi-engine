@@ -126,7 +126,8 @@ $(B)/mbedtls/%.o: $(MBEDTLS)/library/%.c
 # ---- Programs ----
 # hengevm links the restore stack (android/build_restore.sh), which has all of mbedtls.
 RESTORE_LIBS = $(B)/libhengerestore.a $(B)/libzip.a
-$(RESTORE_LIBS): android/build_restore.sh android/host/curl_shim_android.c host/install.c host/libusb_shim.c
+$(B)/libzip.a: $(B)/libhengerestore.a ; # one run of the script makes both
+$(B)/libhengerestore.a: android/build_restore.sh android/host/curl_shim_android.c host/install.c host/libusb_shim.c host/usb_host.h devices/virtio_usb.h devices/virtio.h
 	NDK="$(abspath $(NDK))" BUILD="$(abspath $(B))" PIC=$(PIC) bash android/build_restore.sh
 LZFSE = $(B)/lzfse/lzfse_decode.o $(B)/lzfse/lzfse_decode_base.o $(B)/lzfse/lzfse_fse.o $(B)/lzfse/lzvn_decode_base.o
 $(B)/lzfse/%.o: android/third_party/lzfse/%.c

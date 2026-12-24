@@ -29,7 +29,9 @@ DEPS="$BUILD/deps"
 mkdir -p "$OUT"
 PICFLAG=()
 [ "${PIC:-0}" = 1 ] && PICFLAG=(-fPIC)
-COMMON=("${PICFLAG[@]}" -O2 -g -w -D_GNU_SOURCE -DHAVE_CONFIG_H -I"$ROOT/android/restore_config" -I"$TP/restore_config" -I"$TP"
+# assert() and the like name their file: from the source tree on, not with the folders of the PC it was built on
+TREE="$(cygpath -m "$ROOT" 2>/dev/null || echo "$ROOT")"
+COMMON=("${PICFLAG[@]}" "-ffile-prefix-map=$TREE/=" -O2 -g -w -D_GNU_SOURCE -DHAVE_CONFIG_H -I"$ROOT/android/restore_config" -I"$TP/restore_config" -I"$TP"
         -I"$TP/libusb-1.0" -I"$TP/curl_include"
         -I"$TP/libplist/include" -I"$TP/libimobiledevice-glue/include" -I"$TP/libusbmuxd/include"
         -I"$TP/libimobiledevice/include" -I"$TP/libimobiledevice" -I"$TP/libtatsu/include" -I"$TP/libirecovery/include"
@@ -81,6 +83,7 @@ compile muxd -DPACKAGE_NAME='"usbmuxd"' -DPACKAGE_VERSION='"1.1.1-henge"' -Dmain
     "$TP"/usbmuxd/src/*.c
 compile idr -I"$TP/idevicerestore/src" -DIDEVICERESTORE_NOMAIN -DPACKAGE_NAME='"idevicerestore"' -DPACKAGE_VERSION='"1.0.0-henge"' -- \
     "$TP"/idevicerestore/src/*.c
+rm -f "$OUT"/henge/*.o # always anew: they use the devices' headers, which nothing here watches
 compile henge -std=c11 -I"$ROOT/core" -I"$ROOT/host" -I"$ROOT/devices" -I"$ROOT/android/compat" \
     -include "$ROOT/android/compat/apple_ext.h" -- "$ROOT/host/libusb_shim.c" "$ROOT/host/install.c"
 compile hengecurl -std=c11 -- "$ROOT/android/host/curl_shim_android.c"
