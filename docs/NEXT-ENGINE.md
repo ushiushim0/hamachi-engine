@@ -1,6 +1,6 @@
 # hamachi-next: the next C engine
 
-Hamachi ships two C engines from now on:
+Hamachi-emu ships two C engines from now on:
 
 | | Stable | Next |
 |---|---|---|
